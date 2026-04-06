@@ -44,7 +44,7 @@ from unimol_generation.tasks.generation import (
 from unimol_generation.utils.reward_functions import (
     build_reward_config,
     compute_first_peak_hwhm_reward_from_value,
-    compute_main_peak_hwhm_nm,
+    compute_main_peak_hwhm_ev,
     compute_reward,
 )
 
@@ -255,7 +255,6 @@ class NumpyDataset_for_ARG_Batch:
             'anchor_atom_index': data['anchor_atom_index'],
             'anchor_fg_index': data['anchor_fg_index'],
             'next_donor_candidate_token_id': data.get('next_donor_candidate_token_id', []),
-            'target_spectrum': data.get('target_spectrum'),
         }
 
 
@@ -543,6 +542,11 @@ class IntegratedMolGrower(BaseMolGrower):
 
         # Keep task args for runtime policy switches (stop-action related flags).
         self.args = args
+        if int(getattr(self.args, "spectral_dim", 0)) != 0:
+            raise ValueError(
+                "Strict stop-flow requires --spectral-dim 0. "
+                "Current run enables spectrum conditioning injection, which is disabled by design."
+            )
 
         # Setup Predictors using injected models
         self.ar_model = DependencyInjectedTokenPredictor(
@@ -555,7 +559,6 @@ class IntegratedMolGrower(BaseMolGrower):
         # Property Predictor (external single-stream spectrum/property)
         property_model_path = getattr(args, "property_model_path", None)
         property_dict_path = getattr(args, "property_dict_path", None)
-        property_pretrain_model_path = getattr(args, "property_pretrain_model_path", None)
         property_use_fp16 = getattr(args, "property_use_fp16", False)
         property_spectrum_min = getattr(args, "property_spectrum_min", None)
         property_spectrum_max = getattr(args, "property_spectrum_max", None)
@@ -566,12 +569,16 @@ class IntegratedMolGrower(BaseMolGrower):
         if property_model_path and os.path.exists(property_model_path):
             try:
                 from unimol_generation.moiety_language import MolInfer as MI
+                property_dictionary = None
+                if property_dict_path:
+                    property_dictionary = Dictionary.load(property_dict_path)
+
                 self.property_predictor = MI.Property_Predictor(
                     model_pth=property_model_path,
                     use_cuda=torch.cuda.is_available(),
                     use_fp16=property_use_fp16,
+                    dictionary=property_dictionary,
                     dict_path=property_dict_path,
-                    pretrain_model_path=property_pretrain_model_path,
                     spectrum_min=property_spectrum_min,
                     spectrum_max=property_spectrum_max,
                     interpolate_points=property_spectrum_points,
@@ -623,13 +630,12 @@ class IntegratedMolGrower(BaseMolGrower):
             spectrum_min_cfg = float(getattr(self.reward_config, "spectrum_min", 0.0))
             spectrum_max_cfg = float(getattr(self.reward_config, "spectrum_max", 0.0))
             print(
-                f"{_rank_prefix('RewardCfg')} first_peak_fwhm target_hwhm_nm={fwhm_target}, "
+                f"{_rank_prefix('RewardCfg')} first_peak_fwhm target_hwhm_ev={fwhm_target}, "
                 f"spectrum_range_ev=[{spectrum_min_cfg}, {spectrum_max_cfg}]"
             )
             if fwhm_target < 1.0:
                 print(
-                    f"{_rank_prefix('RewardCfg')} WARNING: target_hwhm_nm={fwhm_target} is very small. "
-                    "If this is not intentional, use 6.0 with temp 0.6 for nm-scale HWHM reward."
+                    f"{_rank_prefix('RewardCfg')} WARNING: target_hwhm_ev={fwhm_target} is very small."
                 )
         
         # Parallelism Setup
@@ -795,12 +801,11 @@ class IntegratedMolGrower(BaseMolGrower):
     def _compute_reward(
         self,
         pred_spectrum: np.ndarray,
-        target_spectrum: Optional[np.ndarray],
         predicted_properties=None,
     ) -> float:
         return compute_reward(
             pred_spectrum=pred_spectrum,
-            target_spectrum=target_spectrum,
+            target_spectrum=None,
             predicted_properties=predicted_properties,
             config=self.reward_config,
         )
@@ -814,7 +819,6 @@ class IntegratedMolGrower(BaseMolGrower):
             'atoms': traj[-1]['atoms'],
             'cg_tokens': traj[-1]['cg_tokens'],
             'cg_edge': traj[-1]['cg_edge_type'], 
-            'target_spectrum': traj[0]['target_spectrum'], 
             # 'target_properties': traj[0]['target_properties'], # properties might be missing in some paths
             'steps': [self._convert_to_light_state_step(step) for step in traj[1:]],
             'final_smiles': traj[-1].get('curr_smiles'),
@@ -830,6 +834,8 @@ class IntegratedMolGrower(BaseMolGrower):
             light['predicted_properties'] = traj[0]['predicted_properties']
         if 'reward' in traj[-1]:
             light['final_reward'] = float(traj[-1]['reward'])
+        if 'computed_hwhm_ev' in traj[0]:
+            light['computed_hwhm_ev'] = traj[0]['computed_hwhm_ev']
         if 'computed_hwhm_nm' in traj[0]:
             light['computed_hwhm_nm'] = traj[0]['computed_hwhm_nm']
         if 'computed_reward' in traj[0]:
@@ -1079,28 +1085,28 @@ class IntegratedMolGrower(BaseMolGrower):
                 print(f"{_rank_prefix('Reward')} computing rewards for {len(preds)} final states")
                 for traj, pred in zip(saved_trajs, preds):
                     predicted_spectrum = pred.get('predictions')
-                    computed_hwhm_nm = None
+                    computed_hwhm_ev = None
                     if predicted_spectrum is not None:
                         predicted_spectrum = np.asarray(predicted_spectrum, dtype=np.float32)
                         traj[0]['final_predicted_spectrum'] = predicted_spectrum
                         traj[0]['predicted_spectrum'] = predicted_spectrum
-                        computed_hwhm_nm = compute_main_peak_hwhm_nm(
+                        computed_hwhm_ev = compute_main_peak_hwhm_ev(
                             predicted_spectrum,
                             spectrum_min=float(getattr(self.reward_config, 'spectrum_min', 1.5)),
                             spectrum_max=float(getattr(self.reward_config, 'spectrum_max', 10.0)),
                         )
                     traj[0]['predicted_properties'] = pred.get('properties')
-                    traj[0]['computed_hwhm_nm'] = computed_hwhm_nm
+                    traj[0]['computed_hwhm_ev'] = computed_hwhm_ev
+                    traj[0]['computed_hwhm_nm'] = computed_hwhm_ev
                     if str(getattr(self.reward_config, 'mode', '')) == 'first_peak_fwhm':
                         reward = compute_first_peak_hwhm_reward_from_value(
-                            hwhm_nm=computed_hwhm_nm,
-                            target_hwhm_nm=float(getattr(self.reward_config, 'fwhm_target', 6.0)),
+                            hwhm_ev=computed_hwhm_ev,
+                            target_hwhm_ev=float(getattr(self.reward_config, 'fwhm_target', 0.1)),
                             temp=float(getattr(self.reward_config, 'temp', 0.6)),
                         )
                     else:
                         reward = self._compute_reward(
                             predicted_spectrum,
-                            traj[0].get('target_spectrum'),
                             predicted_properties=pred.get('properties'),
                         )
                     traj[-1]['reward'] = reward

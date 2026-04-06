@@ -2,6 +2,15 @@ from dataclasses import dataclass
 from typing import Callable, Dict, Optional, Sequence
 
 import numpy as np
+from scipy.integrate import trapezoid
+
+
+_HC_EV_NM = 1239.84193
+_WINDOW_MIN_WL_NM = 400.0
+_WINDOW_MAX_WL_NM = 700.0
+_WINDOW_MIN_EV = _HC_EV_NM / _WINDOW_MAX_WL_NM
+_WINDOW_MAX_EV = _HC_EV_NM / _WINDOW_MIN_WL_NM
+_JACOBIAN_REF_WL_NM = 500.0
 
 
 @dataclass(frozen=True)
@@ -205,10 +214,31 @@ def _coerce_reward_config(config: Optional[RewardConfig]):
         spectrum_max=getattr(config, "spectrum_max", None),
     )
 
-def energy_to_wavelength(energy_ev: float) -> float:
-    const = 1239.84193  # Conversion constant from eV to nm
-    wavelength_nm = const / energy_ev
-    return wavelength_nm
+def energy_to_wavelength(energy_ev):
+    energy = np.asarray(energy_ev, dtype=np.float64)
+    return _HC_EV_NM / np.clip(energy, a_min=1e-12, a_max=None)
+
+
+def _window_spectrum_400_700nm(spectrum: np.ndarray, config: RewardConfig) -> tuple[np.ndarray, np.ndarray]:
+    """Return (x_eV, y) restricted to 400-700 nm equivalent energy window."""
+    y = _sanitize_spectrum(spectrum)
+    if y is None:
+        return np.array([], dtype=np.float32), np.array([], dtype=np.float32)
+
+    x_ev = _get_spectrum_x(len(y), config)
+    mask = (x_ev >= _WINDOW_MIN_EV) & (x_ev <= _WINDOW_MAX_EV)
+    if not np.any(mask):
+        return np.array([], dtype=np.float32), np.array([], dtype=np.float32)
+
+    return x_ev[mask].astype(np.float32), y[mask].astype(np.float32)
+
+
+def _full_spectrum_ev(spectrum: np.ndarray, config: RewardConfig) -> tuple[np.ndarray, np.ndarray]:
+    y = _sanitize_spectrum(spectrum)
+    if y is None:
+        return np.array([], dtype=np.float32), np.array([], dtype=np.float32)
+    x_ev = _get_spectrum_x(len(y), config)
+    return x_ev.astype(np.float32), y.astype(np.float32)
 
 def _resolve_target_peak(target_spectrum, config: RewardConfig) -> Optional[float]:
     if config.peak_target is not None:
@@ -311,13 +341,21 @@ def cie1931_zbar(l):
              +0.681*np.exp(-0.5*((l-459.0)/26.0)**2))
 
 def spectrum_to_xyz(spectrum, config: EmissionRewardConfig):
-    x = _get_spectrum_x(len(spectrum), config)
-    x_wavelengths = energy_to_wavelength(x)
-    spectrum_max = np.max(spectrum) if len(spectrum) > 0 else 1.0
-    spectrum = np.asarray(spectrum, dtype=np.float32) / (spectrum_max + 1e-12)
-    X = np.sum(spectrum * cie1931_xbar(x_wavelengths)) * spectrum_max
-    Y = np.sum(spectrum * cie1931_ybar(x_wavelengths)) * spectrum_max
-    Z = np.sum(spectrum * cie1931_zbar(x_wavelengths)) * spectrum_max
+    x_ev, y = _window_spectrum_400_700nm(spectrum, config)
+    if x_ev.size == 0:
+        return 0.0, 0.0, 0.0
+
+    wavelength_nm = energy_to_wavelength(x_ev).astype(np.float32)
+    # Variable substitution in eV domain with stabilized Jacobian term: 1 / (lambda / 500)^2.
+    jacobian = 1.0 / (np.square(wavelength_nm / _JACOBIAN_REF_WL_NM) + 1e-12)
+
+    integrand_x = y * cie1931_xbar(wavelength_nm) * jacobian
+    integrand_y = y * cie1931_ybar(wavelength_nm) * jacobian
+    integrand_z = y * cie1931_zbar(wavelength_nm) * jacobian
+
+    X = float(trapezoid(integrand_x, x_ev))
+    Y = float(trapezoid(integrand_y, x_ev))
+    Z = float(trapezoid(integrand_z, x_ev))
     return X, Y, Z
 
 def color_coordinates_cie1976(X, Y, Z):
@@ -345,18 +383,17 @@ def _interp_x_at_y_half(x1: float, y1: float, x2: float, y2: float, y_half: floa
     return float(x1 + t * (float(x2) - float(x1)))
 
 
-def _main_peak_hwhm_nm_from_spectrum(spectrum: np.ndarray, config: RewardConfig) -> Optional[float]:
+def _main_peak_hwhm_ev_from_spectrum(spectrum: np.ndarray, config: RewardConfig) -> Optional[float]:
     """
-    Compute main-peak HWHM in nm:
-    1) locate global maximum M,
-    2) find first points below M/2 on left/right,
-    3) linearly interpolate exact half-maximum crossing points,
-    4) return |x_right - x_left| / 2 in nm.
+    Compute main-peak HWHM in eV with a full-spectrum peak search.
 
-    If either side has no crossing below M/2, return 100.0 nm.
+    The peak is selected on the full spectrum first. The 400-700 nm equivalent
+    window is only used as a validity gate for the half-height crossing points:
+    if either crossing falls outside the window, return a large sentinel value.
+    This avoids replacing the true global peak with a lower in-window peak.
     """
-    y = _sanitize_spectrum(spectrum)
-    if y is None or y.size < 3:
+    x_ev, y = _full_spectrum_ev(spectrum, config)
+    if y.size < 3:
         return None
 
     peak_idx = int(np.argmax(y))
@@ -365,33 +402,40 @@ def _main_peak_hwhm_nm_from_spectrum(spectrum: np.ndarray, config: RewardConfig)
         return None
     y_half = 0.5 * peak_val
 
-    x_ev = _get_spectrum_x(len(y), config)
-    x_nm = energy_to_wavelength(x_ev)
-
-    left_cross_nm = None
+    left_cross_ev = None
     for j in range(peak_idx - 1, -1, -1):
         if float(y[j]) < y_half:
-            left_cross_nm = _interp_x_at_y_half(
-                float(x_nm[j]), float(y[j]),
-                float(x_nm[j + 1]), float(y[j + 1]),
+            left_cross_ev = _interp_x_at_y_half(
+                float(x_ev[j]), float(y[j]),
+                float(x_ev[j + 1]), float(y[j + 1]),
                 y_half,
             )
             break
 
-    right_cross_nm = None
+    right_cross_ev = None
     for j in range(peak_idx + 1, len(y)):
         if float(y[j]) < y_half:
-            right_cross_nm = _interp_x_at_y_half(
-                float(x_nm[j - 1]), float(y[j - 1]),
-                float(x_nm[j]), float(y[j]),
+            right_cross_ev = _interp_x_at_y_half(
+                float(x_ev[j - 1]), float(y[j - 1]),
+                float(x_ev[j]), float(y[j]),
                 y_half,
             )
             break
 
-    if left_cross_nm is None or right_cross_nm is None:
-        return 100.0
+    if left_cross_ev is None or right_cross_ev is None:
+        return 1.0
 
-    return float(abs(right_cross_nm - left_cross_nm) * 0.5)
+    if not (_WINDOW_MIN_EV <= left_cross_ev <= _WINDOW_MAX_EV):
+        return 1.0
+    if not (_WINDOW_MIN_EV <= right_cross_ev <= _WINDOW_MAX_EV):
+        return 1.0
+
+    return float(abs(right_cross_ev - left_cross_ev) * 0.5)
+
+
+def _main_peak_hwhm_nm_from_spectrum(spectrum: np.ndarray, config: RewardConfig) -> Optional[float]:
+    # Backward-compatible wrapper; returns eV value under the new design.
+    return _main_peak_hwhm_ev_from_spectrum(spectrum, config)
 
 
 def compute_main_peak_hwhm_nm(
@@ -399,27 +443,37 @@ def compute_main_peak_hwhm_nm(
     spectrum_min: float = 1.5,
     spectrum_max: float = 10.0,
 ) -> Optional[float]:
+    # Backward-compatible API name; returns eV value under the new design.
     cfg = AbsorptionRewardConfig(spectrum_min=float(spectrum_min), spectrum_max=float(spectrum_max))
-    return _main_peak_hwhm_nm_from_spectrum(spectrum, cfg)
+    return _main_peak_hwhm_ev_from_spectrum(spectrum, cfg)
+
+
+def compute_main_peak_hwhm_ev(
+    spectrum,
+    spectrum_min: float = 1.5,
+    spectrum_max: float = 10.0,
+) -> Optional[float]:
+    cfg = AbsorptionRewardConfig(spectrum_min=float(spectrum_min), spectrum_max=float(spectrum_max))
+    return _main_peak_hwhm_ev_from_spectrum(spectrum, cfg)
 
 
 def compute_first_peak_hwhm_reward_from_value(
-    hwhm_nm: Optional[float],
-    target_hwhm_nm: float,
+    hwhm_ev: Optional[float],
+    target_hwhm_ev: float,
     temp: float,
 ) -> float:
     """
     Reward semantics for first_peak_fwhm mode.
-    NOTE: despite legacy arg name `fwhm_target`, the compared quantity is HWHM in nm.
+    NOTE: despite legacy arg name `fwhm_target`, the compared quantity is now HWHM in eV.
     """
-    if hwhm_nm is None:
+    if hwhm_ev is None:
         return 0.0
-    d0 = float(target_hwhm_nm)
+    d0 = float(target_hwhm_ev)
     if d0 <= 0.0:
         return 0.0
     safe_temp = max(float(temp), 1e-6)
     safe_d0 = max(float(d0), 1e-8)
-    return float(np.exp(-abs(float(hwhm_nm) - safe_d0) / (safe_temp * safe_d0)))
+    return float(np.exp(-abs(float(hwhm_ev) - safe_d0) / (safe_temp * safe_d0)))
 
 @register_reward("absorption_intensity")
 def reward_absorption_intensity(
@@ -511,7 +565,7 @@ def reward_first_peak_fwhm(
             spectrum_max=getattr(cfg, "spectrum_max", None),
         )
 
-    d = _main_peak_hwhm_nm_from_spectrum(spectrum, cfg)
+    d = _main_peak_hwhm_ev_from_spectrum(spectrum, cfg)
     d0 = float(getattr(cfg, "fwhm_target", DEFAULT_FIRST_PEAK_FWHM_TARGET))
     return compute_first_peak_hwhm_reward_from_value(d, d0, float(cfg.temp))
 

@@ -29,7 +29,7 @@ from unimol_generation.data import (
     RightPadDataset3D0,
 )
 from unimol_generation.data.trajectory_dataset_stop import TrajectoryDataset as TrajectoryDatasetStop
-from unimol_generation.data import (
+from unimol.data import (
     KeyDataset,
     RightPadDatasetCoord,
 )
@@ -102,6 +102,13 @@ class _EmptyUnicoreDataset(UnicoreDataset):
     def collater(self, samples):
         return {}
 
+
+def _barrier_root_dir():
+    root_dir = os.environ.get("UNIMOL_FS_SYNC_BASE_DIR")
+    if root_dir:
+        return root_dir
+    return os.path.join(os.getcwd(), "barrier_locks")
+
 def filesystem_barrier(unique_id: str, timeout: int = 86400):
     """
     A filesystem-based barrier that ignores NCCL timeouts.
@@ -116,11 +123,10 @@ def filesystem_barrier(unique_id: str, timeout: int = 86400):
 
     rank = torch.distributed.get_rank()
     world_size = torch.distributed.get_world_size()
+    if world_size <= 1:
+        return
 
-    # Use a shared directory visible to all ranks
-    # Assuming current working directory is shared (which is true for this workspace)
-    # or use a specific temp dir.
-    barrier_dir = os.path.join(os.getcwd(), "barrier_locks", unique_id)
+    barrier_dir = os.path.join(_barrier_root_dir(), unique_id)
     
     # 1. Create barrier directory
     if rank == 0:
@@ -181,8 +187,10 @@ def filesystem_barrier_cleanup(unique_id: str):
     """
     if not torch.distributed.is_initialized():
         return
+    if torch.distributed.get_world_size() <= 1:
+        return
     if torch.distributed.get_rank() == 0:
-        barrier_dir = os.path.join(os.getcwd(), "barrier_locks", unique_id)
+        barrier_dir = os.path.join(_barrier_root_dir(), unique_id)
         if os.path.exists(barrier_dir):
             import shutil
             try:
@@ -345,7 +353,6 @@ class GFlowNetGenerationStopTask(UnicoreTask):
         parser.add_argument("--min-steps-save", type=int, default=1, help="Minimum steps for saving terminated trajectories")
         parser.add_argument("--property-model-path", type=str, default=None, help="Checkpoint path for external spectrum/property predictor")
         parser.add_argument("--property-dict-path", type=str, default=None, help="Explicit atom dictionary path used by the external spectrum/property predictor")
-        parser.add_argument("--property-pretrain-model-path", type=str, default=None, help="Explicit backbone/pretrain checkpoint path for the external spectrum/property predictor; if omitted, ignore the stale checkpoint-internal finetune_mol_model path")
         parser.add_argument("--property-batch-size", type=int, default=16, help="Batch size for property prediction")
         parser.add_argument("--property-use-fp16", action="store_true", help="Use fp16 for property prediction")
         parser.add_argument("--property-spectrum-min", type=float, default=1.5, help="Spectrum min for property predictor x-axis")

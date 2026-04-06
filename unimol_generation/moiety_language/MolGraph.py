@@ -1,24 +1,31 @@
-#!/usr/bin/env python 
-from typing import List, Tuple, Dict, Any 
+#!/usr/bin/env python
+from typing import List, Tuple, Dict, Any
 import rdkit
 from rdkit import Chem
-import networkx as nx 
-import copy 
+import networkx as nx
+import copy
 from collections import defaultdict
-import pickle 
-import gc  # del unused variables; gc.collect() 
-import numpy as np 
-from itertools import product, chain 
-#import sys 
-#from pathlib import Path 
+import pickle
+import gc  # del unused variables; gc.collect()
+import numpy as np
+from itertools import product, chain
+#import sys
+#from pathlib import Path
 #sys.path.append(str(Path(__file__).resolve().parent))
 from rdkit.Chem import AllChem
 from rdkit.Chem.rdmolfiles import CanonicalRankAtoms
-from rdkit.Chem.rdFingerprintGenerator import GetMorganGenerator 
-from networkx.algorithms.isomorphism import GraphMatcher 
-from collections import defaultdict 
-from ase.data import chemical_symbols, atomic_numbers  # 转换为元素  
+from rdkit.Chem.rdFingerprintGenerator import GetMorganGenerator
+from networkx.algorithms.isomorphism import GraphMatcher
+from collections import defaultdict
+from ase.data import chemical_symbols, atomic_numbers  # 转换为元素
 import os
+
+# Import backtracking algorithm functions from hybrid_bond_order.py
+from .hybrid_bond_order import (
+    infer_bond_orders_backtracking,
+    extract_backtracking_inputs,
+    inject_bond_orders_to_edges
+)
 
 
 class MolecularContext(object):
@@ -77,10 +84,21 @@ class MolecularContext(object):
         self.func_group = {name: self._compile_smarts(smarts) for name, smarts in func_group.items()}
         self.bond_group = {name: self._compile_smarts(smarts) for name, smarts in bond_group.items()}
         
-        # extract molecular intrinsic context 
-        self.mol = mol # rdkit mol 
-        self.num_atoms = mol.GetNumAtoms() # num of atoms 
-        self.atom_features = self._get_atom_features() # type list[Dict], intrinsic atomic_feature 
+        # extract molecular intrinsic context
+        self.mol = mol # rdkit mol
+
+        # 尝试将分子转换为 Kekulé 形式（单双键交替），以便直接从 RDKit 获取准确的键序信息
+        self.kekulize_success = False
+        try:
+            Chem.Kekulize(self.mol, clearAromaticFlags=True)
+            self.kekulize_success = True
+        except Exception as e:
+            print(f"Warning: Kekulization failed: {e}")
+            self.kekulize_success = self._infer_bond_orders_with_backtracking()
+
+
+        self.num_atoms = mol.GetNumAtoms() # num of atoms
+        self.atom_features = self._get_atom_features() # type list[Dict], intrinsic atomic_feature
         self.edge_features = self._get_edge_features()  # type list[Dict], intrinsic edge_feature
         
         # extract functional group idx from target mol    
@@ -93,6 +111,52 @@ class MolecularContext(object):
     # ==========================
     # 通用、无状态工具函数层（最底层）
     # ==========================
+    def _infer_bond_orders_with_backtracking(self) -> bool:
+        """
+        使用回溯法推断分子的键序信息
+
+        Returns:
+            bool: 是否成功推断键序
+        """
+        print("Falling back to backtracking algorithm for bond order inference.")
+        n_atoms = self.mol.GetNumAtoms()
+        adj_matrix = np.zeros((n_atoms, n_atoms), dtype=int)
+        for bond in self.mol.GetBonds():
+            i, j = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
+            adj_matrix[i][j] = adj_matrix[j][i] = 1
+
+        # 计算每个原子的价键信息
+        non_h_bond_totals = []
+        non_h_conn_counts = []
+        h_conn_counts = []
+        for atom in self.mol.GetAtoms():
+            non_h_bond_totals.append(atom.GetExplicitValence())
+            non_h_neighbors = [n for n in atom.GetNeighbors() if n.GetSymbol() != 'H']
+            non_h_conn_counts.append(len(non_h_neighbors))
+            h_conn_counts.append(atom.GetTotalNumHs())
+
+        # 调用回溯算法
+        bond_orders = infer_bond_orders_backtracking(
+            adj_matrix, non_h_bond_totals, non_h_conn_counts, h_conn_counts
+        )
+
+        if bond_orders:
+            # 将推断的键序应用到分子上
+            for (i, j), order in bond_orders.items():
+                bond = self.mol.GetBondBetweenAtoms(i, j)
+                if bond:
+                    if order == 1:
+                        bond.SetBondType(Chem.BondType.SINGLE)
+                    elif order == 2:
+                        bond.SetBondType(Chem.BondType.DOUBLE)
+                    elif order == 3:
+                        bond.SetBondType(Chem.BondType.TRIPLE)
+            print("Successfully inferred bond orders using backtracking algorithm.")
+            return True
+        else:
+            print("Error: Backtracking algorithm failed to infer bond orders.")
+            return False
+
     def _compile_smarts(self, smarts: str) -> rdkit.Chem.Mol:
         mol = Chem.MolFromSmarts(smarts)
         if mol is None:
@@ -104,7 +168,10 @@ class MolecularContext(object):
         return 2 if atom.IsInRing() else None # 断言：单个环内原子非H连接数为2，避免大稠环->单一稠环连接度不一，非环内原子正常计算连接度
 
     def _get_valence_in_funcgroup(self, atom: rdkit.Chem.Atom) -> int:
-        return atom.GetExplicitValence() - atom.GetDegree() + 2 if atom.IsInRing() else None # 非环内原子正常计算价态，单个环内原子价态+2，同_get_degree
+        """
+        无法在分子环境下决定相同原子在不同环内的价态，且非环内原子价态无法确定，因此先保留为None，后续根据官能团片段信息进行调整   
+        """
+        return None
     
     # 计算官能团片段内原子在分子环境中的degree & valence  
     def _get_degree_in_mol(self, atom: rdkit.Chem.Atom) -> int:
@@ -204,6 +271,7 @@ class FuncGroup_Decomposer(object):
         self.covalent_matrix = self._build_covalent_matrix(self.target_mol.num_atoms, [(begin_idx, end_idx) for begin_idx, end_idx, bond_type in self.target_mol.edge_features])
         self.target_mol_valence = [atom['valence_in_mol'] for atom in self.target_mol.atom_features]
         #self.target_mol_ntx, _, _ = self._convert_mol_2_ntx(fungroup_idx=0, cluster=range(self.target_mol.num_atoms))  
+        return self.target_mol.kekulize_success 
 
     # ==========================
     # 通用、无状态工具函数层（最底层）
@@ -403,16 +471,13 @@ class FuncGroup_Decomposer(object):
             return atom_feature # 原始node信息 
         return [(i, _process_atom_feature(self.target_mol.atom_features[idx], fungroup_idx)) for i, idx in enumerate(cluster)]
 
-    def _adjust_atom_nodes(self, nodes: List[Tuple], degree_in_funcgroup: List, valence_in_funcgroup: List, ring_type: int) -> List[Tuple]:
+    def _adjust_atom_nodes(self, nodes: List[Tuple]) -> List[Tuple]:
         '''根据anchor调整官能团/整个分子的原子节点列表，标注相关特征'''
         nodes = copy.deepcopy(nodes)  # 避免修改原始节点信息 
         anchor_type = {atom: bond_type for (atom_tuple, bond_type) in self.global_anchors for atom in atom_tuple}
         for idx, node in nodes:
             node['anchor'] = anchor_type.get(node['global_atom_idx'], 0)  
             node['anchor'] = 5 if node['global_atom_idx'] in self.triple_fused_anchors else node['anchor']  # 三原子稠合锚点标记5 
-            if ring_type == 0:  
-                node['degree_in_funcgroup'] = degree_in_funcgroup[idx] if degree_in_funcgroup else node['degree_in_funcgroup'] 
-                node['valence_in_funcgroup'] = valence_in_funcgroup[idx] if valence_in_funcgroup else node['valence_in_funcgroup'] # 根据子图调整  
         return nodes 
 
 
@@ -422,44 +487,6 @@ class FuncGroup_Decomposer(object):
         nodes = [(canonical_mapping[node], data) for node, data in nodes] if len(canonical_mapping) > 0 else nodes 
         return sorted(nodes, key=lambda x: x[0]), [(canonical_mapping[u], canonical_mapping[v], data) for u, v, data in edges]
     
-    def _build_edges(self, cluster: Tuple[int], nodes: List[Tuple], fused_bonds = []) -> List[Tuple]: 
-        '''初始化构建官能团/整个分子的边节点列表，标注相关特征'''
-        target_2_local_idx_map = {atom_idx: i for i, atom_idx in enumerate(cluster)} 
-        _edges = [(target_2_local_idx_map[begin_idx], target_2_local_idx_map[end_idx]) for begin_idx, end_idx, bond_type in self.target_mol.edge_features \
-                  if begin_idx in cluster and end_idx in cluster] # 获取初始边列表 
-        _edges_type = {tuple(sorted([u, v])): 1 for u, v in _edges}  # 默认边类型为单键     
-        # 修改bond order: fused bond 是人为指定的local idx 
-        for u, v, bond_order in fused_bonds: 
-            _edges_type[tuple(sorted([u,v]))] = bond_order  
-        covalent_matrix = self._build_covalent_matrix(len(cluster), _edges) # 构建共价连接矩阵  
-        
-        valence_list = [node['valence_in_funcgroup'] for idx, node in nodes] 
-        
-        # 基于贪心策略, 添加必要的双键   
-        def _update_edge_type(_edges_type: Dict, cand_idx: int, cluster: Tuple[int]) -> Tuple[Dict, set]:
-            edges_type = copy.deepcopy(_edges_type)
-            saturated = {
-                i for i in range(len(cluster)) if self._is_saturated(i, edges_type, valence_list[i])
-            }
-            for atom_idx in range(len(cluster)):
-                if atom_idx in saturated:
-                    continue
-                neighbors = sorted(np.where(covalent_matrix[atom_idx] == 1)[0].tolist()) # 获取邻居原子列表  
-                candidate_bonds = [
-                    tuple(sorted([atom_idx, nb]))
-                    for nb in neighbors if nb not in saturated
-                ] 
-                if candidate_bonds and self._calc_current_valence(atom_idx, edges_type, neighbors) < valence_list[atom_idx]:
-                    u, v = sorted(candidate_bonds[cand_idx]); edges_type[(u, v)] = 2  # 升级为双键 
-                    saturated.update(idx for idx in (u, v) if self._is_saturated(idx, edges_type, valence_list[idx]))
-            
-            return edges_type, saturated 
-        
-        edges_type, saturated = _update_edge_type(_edges_type, 0, cluster)  
-        if len(saturated) < len(cluster):  # 仍有未饱和原子，尝试从另一侧边升级双键 
-            edges_type, saturated = _update_edge_type(_edges_type, -1, cluster)
-        
-        return [(u, v, {'bond_type':order}) for (u, v), order in edges_type.items()], len(saturated) == len(cluster) 
     
     def _calc_degree_in_funcgroup(self, atom_idx: int, edges: List[Tuple]) -> int:
         '''计算某个原子在官能团/整个分子片段内的连接度'''
@@ -475,7 +502,6 @@ class FuncGroup_Decomposer(object):
             if atom_idx in (u, v)
         ) 
 
-
     def _extract_subgraph_nodes_and_edges(self, fungroup_idx: int, cluster: Tuple[int]) -> Tuple[List[Tuple], List[Tuple]]:
         '''从目标分子的ntx 提取子图的节点 & 边，针对非环类体系'''
         target_2_local_idx_map = {atom_idx: i for i, atom_idx in enumerate(cluster)}
@@ -486,98 +512,25 @@ class FuncGroup_Decomposer(object):
                 data = copy.deepcopy(data); edges.append((target_2_local_idx_map[u], target_2_local_idx_map[v], data)) # u, v 为全局idx，我们需要转换为局部idx 
         return nodes, edges  
 
-    def _calibration_atom_nodes(self, nodes: List[Tuple]) -> List[Tuple]:
-        '''校准nodes, 环的锚点上连接多个重原子需要把可能的双键价键贡献去除
-        '''
-        for node in nodes:
-            if node[1]['anchor'] == 4:
-                # 寻找连接的锚点, 然后利用self.target_mol_ntx.get_edge_data(idx0,idx1)
-                curr_idx = node[1]['global_atom_idx']
-                connected_anchors = self.global_donor_acceptor_map.get(tuple([curr_idx]), set()) 
-                residue_valence_correction = sum([self.target_mol_ntx.get_edge_data(curr_idx, anchor_idx)['bond_type'] - 1 for anchor_idx in connected_anchors])
-                node[1]['valence_in_funcgroup'] -= residue_valence_correction
-        return nodes
-
-    def _init_node_and_edge(self, fungroup_idx: int, cluster: Tuple[int]) -> Tuple[List[Tuple], List[Tuple]]:
-        '''初始化官能团/整个分子的原子节点 & 边节点列表，标注相关特征'''
-        nodes_from_mol, edges_from_mol = self._extract_subgraph_nodes_and_edges(fungroup_idx, cluster) 
-        nodes = self._adjust_atom_nodes(nodes_from_mol, [], [], 1) 
-        nodes = self._calibration_atom_nodes(nodes) # 校正连接锚点的原子价态 
-        return nodes, edges_from_mol 
-
     def _convert_mol_2_ntx(self, fungroup_idx: int, cluster: Tuple[int]) -> Dict:
         '''将某个官能团/整个分子的原子idx列表 转化为 ntx格式，标注相关特征，针对环类体系'''
-        nodes, edges_from_mol = self._init_node_and_edge(fungroup_idx, cluster)  
-        edges, kekulize_flag = self._build_edges(cluster, nodes) 
-        
-        if kekulize_flag is False:
-            print("Warning: Unable to fully satisfy valence for functional group, revaluate the valece in nodes") 
-            ###################### 更新node上稠合位点的价键，部分位点的双键可能在环外 ######################
-            # 1. 提取所有的稠合边
-            fused_edges = [anchor[0] for anchor in self.global_anchors if anchor[1] == 3]  # 双原子以上稠合边
-            fused_edges_in_cluster = [fused_edge for fused_edge in fused_edges if fused_edge[0] in cluster and fused_edge[1] in cluster] 
-            target_2_local_idx_map = {atom_idx: i for i, atom_idx in enumerate(cluster)}  
-            local_fused_edges_in_cluster = [(target_2_local_idx_map[u], target_2_local_idx_map[v]) for u, v in fused_edges_in_cluster] 
-            # 2. 维护稠合原子相关的稠合边 
-            edge_info_of_fused_nodes = self._calc_edge_info_of_fused_nodes(nodes) # 获取稠合原子相关的边信息  
-            edge_info_of_fused_nodes = self._update_saturated_fused_nodes(nodes, edge_info_of_fused_nodes) # 若为饱和原子，三根键均为单键 
-           
-            for fused_in_cluster, fused_in_mol in zip(local_fused_edges_in_cluster, fused_edges_in_cluster): 
-                neibor_cluster, neibor_idx = self._find_neighbor_fused_cluster(fused_in_mol, fungroup_idx) # 寻找另一个稠合环
-                neibor_nodes, neibor_edges_from_mol = self._init_node_and_edge(neibor_idx, neibor_cluster) # 提取另一个稠合环的node & edge
-                # 根据fused_in_cluster的两个原子，来给出双键边候选，若稠合边满足双键，候选直接维稠合边； 否则，非饱和原子另外两条边选择一条，此刻需要copy nodes & edges来验证，
-                # 建议新开两个函数 1. 寻找候选边 2. 检查双键候选的环合理性
-                # 检查 fused_in_cluster 是否可能形成双键
-                double_bond_atom_idx = [node['global_atom_idx'] for idx, node in nodes if idx in fused_in_cluster and node['valence_in_mol'] > node['degree_in_mol']]
-                # 进一步根据edge_info_of_fused_nodes 检查 double_bond_atom_idx 是否满足双键条件
-                double_bond_atom_idx = self._check_double_bond_atom(double_bond_atom_idx, edge_info_of_fused_nodes, neibor_cluster)
 
-                # 采用全局idx 方便后续处理, 若稠合键不能双键，找另外两个可能的edge 
-                double_bond_idxs_candidate = [double_bond_atom_idx] if len(double_bond_atom_idx) == 2 else self._select_double_bond_candidates(double_bond_atom_idx[0], fused_in_mol, edge_info_of_fused_nodes) 
-                
-                # 通过edge_info_of_fused_nodes 备份 & 更新候选node, 尝试生成edge (假定已知双键，然后更新node上funcgroup下的valence)
-                for idx, double_bond_idxs in enumerate(double_bond_idxs_candidate):
-                    neibor_nodes_tmp = self._update_valence(neibor_nodes, edge_info_of_fused_nodes, double_bond_idxs) 
-                    local_2_target_idx_map_tmp = {i: atom_idx for i, atom_idx in enumerate(neibor_cluster)}
-                    target_2_local_idx_map_tmp = {atom_idx: i for i, atom_idx in enumerate(neibor_cluster)}
-                    if double_bond_idxs[0] not in neibor_cluster or double_bond_idxs[1] not in neibor_cluster: # 需要找到neibor内的edge位置 
-                        single_bond_idxs = double_bond_idxs_candidate[1 - idx] # 只有两个候选1-idx
-                        fused_bonds = [(target_2_local_idx_map_tmp[single_bond_idxs[0]], target_2_local_idx_map_tmp[single_bond_idxs[1]], 1)]
-                    else:
-                        fused_bonds = [(target_2_local_idx_map_tmp[double_bond_idxs[0]], target_2_local_idx_map_tmp[double_bond_idxs[1]], 2)]
-                    neibor_edges_tmp, neibor_kekulize_flag_tmp = self._build_edges(neibor_cluster, neibor_nodes_tmp, fused_bonds = fused_bonds) 
-                    global_neibor_edges_tmp = {tuple(sorted([local_2_target_idx_map_tmp[u], local_2_target_idx_map_tmp[v]])): data['bond_type'] for u, v, data in neibor_edges_tmp}
-                    if neibor_kekulize_flag_tmp:  
-                        # 更新稠合边信息，便于后续使用 
-                        _edge_info_of_fused_nodes = self._update_edge_info_of_fused_nodes(edge_info_of_fused_nodes, double_bond_idxs, global_neibor_edges_tmp) # 更新保存双键的字典      
-                        # 进一步检查稠合位点是否存在化学键超出阈值
-                        if self._check_fused_node_overvalence(_edge_info_of_fused_nodes, neibor_nodes_tmp) is False: 
-                            edge_info_of_fused_nodes = _edge_info_of_fused_nodes  # 确认更新
-                            break 
-            # 利用最终更新的edge_info_of_fused_nodes 来更新最终的nodes  
-            nodes = self._update_valence(nodes, edge_info_of_fused_nodes, []) 
-            edges, kekulize_flag = self._build_edges(cluster, nodes)
-            assert kekulize_flag is True, "Failed to kekulize even after calibration, please check the functional group structure."
+        # 1. 从分子提取node, edge, node的in funcgroup degree & valence 缺失， edge信息正确 
+        # 2. 根据edge信息， 更新 node的in funcgroup degree & valence    
+        # 3. 根据全局anchor信息，调整node的anchor特征    
 
-    
-        nodes, edges = self._canonicalmap_nodes_and_edges(nodes, edges)
+        nodes, edges = self._extract_subgraph_nodes_and_edges(fungroup_idx, cluster)  
+        nodes = self._adjust_atom_nodes(nodes) 
+        degree_in_funcgroup = {idx: self._calc_degree_in_funcgroup(idx, edges) for idx, node in nodes}
+        valence_in_funcgroup = {idx: self._calc_valence_in_funcgroup(idx, edges) for idx, node in nodes}
+        for idx, node in nodes:
+            node['degree_in_funcgroup'] = degree_in_funcgroup[idx]
+            node['valence_in_funcgroup'] = valence_in_funcgroup[idx]
+        nodes, edges = self._canonicalmap_nodes_and_edges(nodes, edges)        
         G = nx.Graph()
         G.add_nodes_from(nodes); G.add_edges_from(edges)
         return G, self._nx_2_smiles(G), self._nx_2_smiles(G,sanitize=False), [node[1]['global_atom_idx'] for node in nodes]  # 返回canonical后的ntx & smiles & 全局原子idx列表 
 
-    def _extract_subgraph_2_ntx(self, fungroup_idx: int, cluster: Tuple[int]) -> Dict:
-        '''从目标分子的ntx 提取子图，针对非环类体系'''
-        nodes_from_mol, edges_from_mol = self._extract_subgraph_nodes_and_edges(fungroup_idx, cluster)  
-        # 获取原子degree & valence 
-        degree_in_funcgroup = {idx: self._calc_degree_in_funcgroup(idx, edges_from_mol) for idx, node in nodes_from_mol} 
-        valence_in_funcgroup = {idx: self._calc_valence_in_funcgroup(idx, edges_from_mol) for idx, node in nodes_from_mol}  
-        nodes = self._adjust_atom_nodes(nodes_from_mol, degree_in_funcgroup, valence_in_funcgroup, 0) 
-        
-        nodes, edges = self._canonicalmap_nodes_and_edges(nodes, edges_from_mol) 
-
-        G = nx.Graph()
-        G.add_nodes_from(nodes); G.add_edges_from(edges)
-        return G, self._nx_2_smiles(G), self._nx_2_smiles(G,sanitize=False), [node[1]['global_atom_idx'] for node in nodes]  # 返回canonical后的ntx & smiles & 全局原子idx列表  
 
     # 官能团级的连接 & 位点确认, coarse grain 暂时不需要， 下一个class需要
     # anchors需要确定位点连接化学键类型(可能存在双键、三键连接)
@@ -590,8 +543,7 @@ class FuncGroup_Decomposer(object):
             if anchor[1] == 1 or anchor[1] == 4:  # 连接锚点, 1单键；4双键 
                 self.global_donor_acceptor_map[tuple([anchor[0][0]])].add(anchor[0][1]); self.global_donor_acceptor_map[tuple([anchor[0][1]])].add(anchor[0][0])
             else:  # 稠合锚点 
-                self.global_donor_acceptor_map[tuple(sorted(anchor[0]))].update(tuple(sorted(anchor[0]))) 
-        
+                self.global_donor_acceptor_map[tuple(sorted(anchor[0]))].update(tuple(sorted(anchor[0])))   
         return  
 
     def _to_dict(self, FuncGroup_withring_ntx: List, FuncGroup_nonring_ntx: List, Smiles_withring: List, Smiles_nonring: List, Global_atomidx_withring: List, Global_atomidx_nonring: List, Smiles_withring_noncanonical: List, Smiles_nonring_noncanonical: List) -> Dict:
@@ -614,7 +566,8 @@ class FuncGroup_Decomposer(object):
     def decompose(self, mol: rdkit.Chem.Mol) -> Dict: 
         '''主入口：执行分子分解流程，得到官能团的ntx, 官能团粗粒化连接，目标分子下锚点间的map等'''
         # target mol 的 原子 + 边 + 官能团索引 
-        self._construct_target_mol(mol) # 得到target_mol object 
+        if not self._construct_target_mol(mol): # 得到target_mol object
+            return None
 
         # 获取目标分子内的给受体锚点anchor & anchor map  
         self._identify_fungroup_anchors()  
@@ -633,9 +586,10 @@ class FuncGroup_Decomposer(object):
 
         # nonring官能团
         FuncGroup_nonring_ntx, Smiles_nonring, Smiles_nonring_noncanonical, Global_atomidx_nonring = (zip(*[
-            self._extract_subgraph_2_ntx(fungroup_idx, cluster)
+            self._convert_mol_2_ntx(fungroup_idx, cluster)
         for fungroup_idx, cluster in enumerate(self.target_mol.nonring_funcgroup)]) if len(self.target_mol.nonring_funcgroup) > 0 else ([], [], [], [])
         )
+        
         return self._to_dict(list(FuncGroup_withring_ntx) , list(FuncGroup_nonring_ntx), 
                              list(Smiles_withring), list(Smiles_nonring), 
                              list(Global_atomidx_withring), list(Global_atomidx_nonring),
@@ -1131,10 +1085,114 @@ class FuncGroup_Tokenizer(object):
                 updated_edges[idx] = (u, v, {'bond_type': intermediate_edges_type_updated[tuple(sorted([u, v]))]})  # 更新边类型
         return updated_edges
 
+    def _extract_backtracking_inputs_from_ntx(self, intermediate_ntx: nx.Graph) -> Dict:
+        '''
+        从 intermediate_ntx 提取回溯算法所需的输入参数
+
+        Returns:
+            Dict with keys: adj_matrix, non_h_bond_totals, non_h_conn_counts,
+                           node_to_idx, idx_to_node
+        '''
+        nodes = list(intermediate_ntx.nodes())
+        n_atoms = len(nodes)
+
+        node_to_idx = {node: i for i, node in enumerate(nodes)}
+        idx_to_node = {i: node for i, node in enumerate(nodes)}
+
+        # 构建邻接矩阵
+        adj_matrix = np.zeros((n_atoms, n_atoms), dtype=int)
+        for u, v in intermediate_ntx.edges():
+            i, j = node_to_idx[u], node_to_idx[v]
+            adj_matrix[i][j] = adj_matrix[j][i] = 1
+
+        # 提取价键信息：根据当前 degree 决定使用哪个 valence
+        non_h_bond_totals = []
+        non_h_conn_counts = []
+
+        for i in range(n_atoms):
+            node = idx_to_node[i]
+            ndata = intermediate_ntx.nodes[node]
+            actual_degree = intermediate_ntx.degree(node)
+
+            # 如果当前 degree == degree_in_mol，使用 valence_in_mol，否则使用 valence_in_funcgroup
+            if actual_degree == ndata['degree_in_mol']:
+                target_valence = ndata['valence_in_mol']
+            else:
+                target_valence = ndata['valence_in_funcgroup'] + actual_degree - ndata['degree_in_funcgroup']  # 根据当前连接数调整 valence_in_funcgroup，得到当前价键总和的目标值
+
+            non_h_bond_totals.append(target_valence)
+            non_h_conn_counts.append(actual_degree)
+
+        return {
+            'adj_matrix': adj_matrix,
+            'non_h_bond_totals': non_h_bond_totals,
+            'non_h_conn_counts': non_h_conn_counts,
+            'node_to_idx': node_to_idx,
+            'idx_to_node': idx_to_node
+        }
+
+    def _apply_backtracking_bond_orders(self, intermediate_ntx: nx.Graph) -> nx.Graph:
+        '''
+        对 intermediate_ntx 运行回溯法求解 bond order，并将结果写回图的边
+
+        Returns:
+            更新了边 bond_type 的 intermediate_ntx
+        '''
+        bt_inputs = self._extract_backtracking_inputs_from_ntx(intermediate_ntx)
+
+        bond_orders = infer_bond_orders_backtracking(
+            adj_matrix=bt_inputs['adj_matrix'],
+            non_h_bond_totals=bt_inputs['non_h_bond_totals'],
+            non_h_conn_counts=bt_inputs['non_h_conn_counts'],
+            h_conn_counts=[]
+        )
+
+        if bond_orders is None:
+            print("Warning: Backtracking failed to find valid bond orders")
+            return intermediate_ntx
+
+        # 将回溯结果写回图的边
+        idx_to_node = bt_inputs['idx_to_node']
+        for (i, j), order in bond_orders.items():
+            u, v = idx_to_node[i], idx_to_node[j]
+            if intermediate_ntx.has_edge(u, v):
+                intermediate_ntx[u][v]['bond_type'] = order
+
+        return intermediate_ntx
+
+    def _check_valence_rationality(self, intermediate_ntx: Dict) -> bool:
+        '''
+        检查每个节点的实际连接数与实际价键总和是否合理
+        若实际连接数 = degree_in_mol，但实际价键总和 != valence_in_mol，返回 True (需要回溯)
+
+        Returns:
+            bool: True 表示需要回溯法修正，False 表示价键合理
+        '''
+        for n, ndata in intermediate_ntx.nodes(data=True):
+            # 计算当前节点的实际连接数和实际价键总和
+            actual_degree = intermediate_ntx.degree(n)
+            actual_valence = sum(
+                intermediate_ntx[n][neighbor].get('bond_type', 1)
+                for neighbor in intermediate_ntx.neighbors(n)
+            )
+
+            # 检查：若实际连接数已达到目标，但价键总和不匹配，需要回溯
+            if actual_degree == ndata['degree_in_mol'] and actual_valence != ndata['valence_in_mol']:
+                return True
+
+        return False
+
     def _Update_Graph(self, intermediate_ntx: Dict, intermediate_clusters: List[Tuple]) -> Dict:
         '''
         基于更新后的节点 & 边信息，更新node信息，主要是多环稠合anchor的更新
         '''
+        # 检查价键问题，决定是否需要回溯法更新化学键信息
+        need_backtracking = self._check_valence_rationality(intermediate_ntx)
+
+        if need_backtracking:
+            # 调用回溯法修正价键
+            intermediate_ntx = self._apply_backtracking_bond_orders(intermediate_ntx)
+
         for n, ndata in intermediate_ntx.nodes(data=True):
             # 更新稠合锚点信息  
             if ndata['anchor'] == -5 and sum([n in cluster for cluster in intermediate_clusters]) < 3:
@@ -1309,7 +1367,9 @@ class FuncGroup_Tokenizer(object):
 
     def Tokenize_Flow(self, mol: rdkit.Chem.Mol, funcgroup_data: Dict, max_mol_num: int, save_pth: str) -> Dict: 
         '''调用FuncGroup_Tokenize & Build_Token_Vocab 完成单分子内tokenization流程，借助slurm脚本并行化完成多分子tokenization, 该函数也可并发''' 
-        self._construct_global_context(mol, funcgroup_data) # 初始化target mol & func group data  
+        if not self._construct_global_context(mol, funcgroup_data): # 初始化target mol & func group data  
+            print("Failed to construct global context for the given molecule. Please check the input data.")
+            return None
         # 调用_FuncGroup_Tokenize 获取单分子token
         # 可以先看funcgroup数目 & funcgroup_withring数目，过大可以只取部分   
         for fungroup_idx, funcgroup_ntx in enumerate(self.funcgroup_data['funcgroup_withring_ntx']):  
@@ -1637,7 +1697,7 @@ class Token_Trajectory_Generator(FuncGroup_Tokenizer):
 
         Traj_data = []
         for ii in sampled_idx:
-            traj = self._Update_traj(self.single_step_trajectories[ii], ii)
+            traj = self._Update_traj(self.single_step_trajectories[ii], ii, gen_3d=True)
             if len(traj) > 0:
                 Traj_data.append(traj)
         with open(save_pth, 'wb') as f:
@@ -1675,6 +1735,425 @@ class Token_Trajectory_Generator(FuncGroup_Tokenizer):
         self._Build_Traj_Lib(save_pth, do_3d_idx=do_3d_idx) if len(do_3d_idx) == 0 else self._Build_Traj_Lib_3d(save_pth, do_3d_idx=do_3d_idx) 
         return self.single_step_trajectories 
 
+class Full_Token_Trajectory_Generator(FuncGroup_Tokenizer):
+    """ 
+    Class for generating token trajectories based on target molecule. 
+    We will generate full traj for each target molecule, which means we will keep all the intermediate states 
+    during the growth process step by step. 
+    """
+    def __init__(self):
+        super(Full_Token_Trajectory_Generator, self).__init__() 
+        # with open(f'{donor_pth}', 'rb') as f:
+        #     self.donor_tokens  = pickle.load(f) # 加载全局donor token 信息. 
+        # with open(f'{acceptor_pth}', 'rb') as f:
+        #     self.acceptor_tokens = pickle.load(f) # 加载全局acceptor token 信息.
+        self.full_step_trajectories = []  # 存储单步轨迹   
+    
+    # ==========================
+    # 通用、无状态工具函数层（最底层）
+    # ==========================
+    def _locate_token_id_in_global_vocab(self, token: Tuple) -> str:
+        '''基于token信息，定位全局token id'''
+        _, _, _, anchor_id, _ = self._Locate_anchor_information_in_funcgroup(token) 
+        canonical_smiles = self.funcgroup_data['funcgroup_smiles_withring'][token[0]] if token[3] == 1 else self.funcgroup_data['funcgroup_smiles_nonring'][token[0]]
+        token_id = canonical_smiles + '_' + anchor_id    
+        return token_id  # 全局token id 
+    
+    def _calc_cg_node(self, cg_idx: List[Tuple]) -> List:
+        cg_nodes = []
+        for idx in cg_idx:
+            smi = self.funcgroup_data['funcgroup_smiles_withring'][idx[0]] if idx[1] == 1 else self.funcgroup_data['funcgroup_smiles_nonring'][idx[0]]
+            cg_nodes.append(smi)
+        return cg_nodes 
+
+    def _calc_cg_node_feature(self, intermediate_ntx: Dict, intermediate_cluster: List[Tuple]) -> List: 
+        atom_features = self._get_atom_features(intermediate_ntx)  # 基于anchor类型获取原子特征
+        return [self._static_unsaturated_anchors([atom_features[idx] for idx in cluster]) for cluster in intermediate_cluster]
+    
+    def _calc_cg_edge(self, acceptor_cg_anchor: Tuple, cg_edge: List, n_cgs: int) -> List:
+        cg_edge = copy.deepcopy(cg_edge) 
+        for u in acceptor_cg_anchor[0]:
+            cg_edge.append((u, n_cgs, acceptor_cg_anchor[1]))
+        return cg_edge
+
+    def _get_cg_idx(self, intermediate_cluster: List[Tuple], acceptor_anchor: List) -> List[int]:
+        intermediate_anchor = [anchor[0] for anchor in acceptor_anchor] # 中间体anchor原子idx  
+        intermediate_anchor_type = [anchor[2] for anchor in acceptor_anchor]  # 中间体anchor类型 
+        cg_ids = []; cg_types = []
+        for idx, anchor in enumerate(intermediate_anchor):
+            if anchor > 2:
+                _cg_id_0 = [i for i, cluster in enumerate(intermediate_cluster) if anchor[0] in cluster and anchor[1] in cluster]
+                _cg_id_1 = [i for i, cluster in enumerate(intermediate_cluster) if anchor[1] in cluster and anchor[2] in cluster] 
+                assert len(_cg_id_0) == 1 and len(_cg_id_1) == 1, "Cannot locate coarsegrained idx for the given acceptor anchor."
+                cg_ids.append(tuple([_cg_id_0[0], _cg_id_1[0]]))  # 三原子稠合锚点 
+                cg_types.append(intermediate_anchor_type[idx])
+            else:
+                _cg_id = [i for i, cluster in enumerate(intermediate_cluster) if all([atom_idx in cluster for atom_idx in anchor])]
+                assert len(_cg_id) == 1, "Cannot locate coarsegrained idx for the given acceptor anchor."
+                cg_ids.append(tuple(_cg_id))
+                cg_types.append(intermediate_anchor_type[idx]) 
+        return cg_ids, cg_types 
+
+    def _calc_anchor_fp(self, anchor_idx: Tuple, nodes: List) -> str:
+        '''基于受体锚点的fp, 便于和给体的给体锚点指纹比对'''
+        anchor_fea = [(node['anchor'], node['Z'], node['valence_in_mol'], node['degree_in_mol']) for idx, node in nodes if idx in anchor_idx]
+        anchor_fea.sort(reverse=True)
+        return '_'.join([f'{fea[0]}*{fea[1]}*{fea[2]}*{fea[3]}' for fea in anchor_fea])  # 基于anchor类型获取原子特征字符串  
+
+    # def _locate_matching_token_id_in_global_vocab(self, token_id: str) -> List:
+    #     '''基于token信息，定位给受体位点吻合的全局token id 列表'''
+    #     # 稠合锚点：原子类型，分子环境下总价键 & 总连接数，锚点类型
+    #     # 连接锚点：锚点类型，分子环境下总价键数未饱和，且适用于锚点类型 
+    #     # 目前的代码存在问题 
+    #     def _match_anchor(donor_anchor_type: str, donor: Dict) -> bool:
+    #         return any([donor_anchor_type == donor[key] for key in ['triple_anchor_type', 'double_anchor_type', 'double_anchor_type_0', 'double_anchor_type_1', 'single_anchor_type'] if donor[key] is not None])
+    #     donor_token = self.donor_tokens[token_id] # 当前donor token
+    #     donor_anchor_type = donor_token['triple_anchor_type'] if donor_token['triple_anchor_type'] is not None else donor_token['double_anchor_type'] if donor_token['double_anchor_type'] is not None else donor_token['single_anchor_type'] 
+    #     return [token_id for token_id, donor in self.donor_tokens.items() if _match_anchor(donor_anchor_type, donor) or donor['unsaturated_single_atom']]  # 返回所有符合的token id 列表
+
+    def _get_3d_coordinates(self, ntx: Dict) -> np.ndarray: 
+        def _check_bond(coords, bonds):
+            for a1, a2, _ in bonds:
+                dist = np.linalg.norm(coords[a1] - coords[a2])
+                if dist > 1.9:
+                    return False
+            return True       
+        mol = self._nx_2_mol(ntx) # 转换为非canonical mol 
+        Chem.SanitizeMol(mol)
+        mol = Chem.AddHs(mol)
+        bonds = [(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx(), bond.GetBondType()) for bond in mol.GetBonds()]
+        AllChem.EmbedMolecule(mol, randomSeed=0xf00d)
+        AllChem.UFFOptimizeMolecule(mol, maxIters=100) 
+        conf = mol.GetConformer()
+        coords = np.array([list(conf.GetAtomPosition(i)) for i in range(mol.GetNumAtoms())])
+        symbols = [atom.GetSymbol() for atom in mol.GetAtoms()]
+        if not _check_bond(coords, bonds):
+            return [] # 避免不合理结构
+        else:
+            return np.array([cc for cc, ss in zip(coords, symbols) if ss != 'H'], dtype=np.float32)  # 去除氢原子坐标  
+    
+    def _get_atom_features(self, ntx: Dict) -> np.ndarray:
+        '''基于traj_data获取原子特征, 单键连接'''
+        return [max(node['anchor'],0) for idx, node in ntx.nodes(data=True)]  # 基于anchor类型获取原子特征 
+
+    def _get_full_atom_features(self, ntx: Dict) -> np.ndarray: 
+        return [
+            tuple([max(node['anchor'],0), node['degree_in_funcgroup'], node['valence_in_funcgroup'], node['degree_in_mol'], node['valence_in_mol']])
+            for idx, node in ntx.nodes(data=True)
+            ]  # 基于anchor类型获取原子特征
+    
+    def _get_coarsegrained_coordinates(self, traj_data: Dict) -> np.ndarray:
+        coords = np.array(traj_data['coordinates'])  # 原子坐标 
+        return np.array([coords[list(idx)].mean(axis=0) for idx in traj_data['cg_cluster']], dtype=np.float32)  # 基于粗粒化idx获取粗粒化坐标
+
+    def _ntx_2_smiles(self, G: Dict, sanitize: bool = True) -> str: 
+        '''将ntx图转换为canonical smiles'''  
+        mol = self._nx_2_mol(G)
+        Chem.SanitizeMol(mol) if sanitize else None 
+        return Chem.MolToSmiles(mol, canonical=True)  
+
+    def _static_unsaturated_anchors(self, atom_features: List[int]) -> List[int]:
+        return [
+            atom_features.count(0),  # 不连接锚点数  
+            atom_features.count(1),  # 单键连接锚点数
+            atom_features.count(4),  # 双键连接锚点数
+            atom_features.count(2),  # 单原子稠合锚点数
+            atom_features.count(3),  # 双原子稠合锚点数
+            atom_features.count(5)   # 三原子稠合锚点数 
+        ]
+
+    def _select_by_id(self, x: List, idx: List[int]) -> List:
+        return [x[i] for i in idx] 
+    
+    # ===============================
+    # main函数调用的中间层 
+    # ===============================
+    def _get_mol_features(self, traj_data: Dict) -> str: 
+        atom_features = traj_data['atom_feature']
+        return '_'.join([str(anchor_num) for anchor_num in self._static_unsaturated_anchors(atom_features)])  # 基于anchor类型获取分子特征字符串
+
+    def _sample_idx_by_group(self, group_labels: List, max_num: int) -> List[int]: 
+        '''基于group labels 分组采样idx，保证每个group 至少有一个样本'''  
+        group_to_idxs = {}
+        for g, idx in group_labels:
+            group_to_idxs.setdefault(g, []).append(idx)
+        num_groups = len(group_to_idxs)
+        if num_groups == 0:
+            return []
+        per_group = max(max_num // num_groups, 1)
+        sampled = []
+        for idxs in group_to_idxs.values():
+            sampled.extend(idxs[: per_group])
+        return sorted(sampled)
+
+
+    def _Calc_fp(self, tokens: List) -> List:
+        fps = []
+        for token in tokens:
+            canonical_smiles = self.funcgroup_data['funcgroup_smiles_withring'][token[0]] if token[3] == 1 else self.funcgroup_data['funcgroup_smiles_nonring'][token[0]]
+            _, _, _, anchor_id = self._Locate_anchor_information_in_funcgroup(token)
+            fps.append(canonical_smiles + '_' + anchor_id)
+        return fps 
+
+    def _Calc_cg_node(self, cg_idx: List) -> List:
+        return [self._calc_cg_node(_cg_idx) for _cg_idx in cg_idx] 
+
+    def _Calc_cg_node_feature(self, intermediate_ntxs: List, intermediate_clusters: List) -> List: 
+        return [self._calc_cg_node_feature(intermediate_ntx, intermediate_cluster) for intermediate_ntx, intermediate_cluster in zip(intermediate_ntxs, intermediate_clusters)]
+
+    def _Calc_cg_edge(self, acceptor_cg_anchors: List, cg_edges: List) -> List:
+        n_cgs = max([max(u,v) for u, v, _ in cg_edges]) + 1 if len(cg_edges) > 0 else 1 
+        return [self._calc_cg_edge(acceptor_cg_anchor, cg_edges, n_cgs) for acceptor_cg_anchor in acceptor_cg_anchors] 
+        
+    def _Update_traj(self, traj: Dict, intermediate_idx: int, gen_3d = False) -> Dict:
+        # if len(traj['next_donor_token_fp']) == 0:
+        #     return []
+        traj.update({
+                'atoms': [chemical_symbols[data['Z']] for idx, data in traj['atom_ntx'].nodes(data=True)],  # 原子元素列表 
+                'bonds': [(u, v, data['bond_type']) for u, v, data in traj['atom_ntx'].edges(data=True)],  # 键列表 
+                'atom_feature': self._get_atom_features(traj['atom_ntx']),  # 原子特征列表 
+                'atom_full_feature': self._get_full_atom_features(traj['atom_ntx']),  # 原子完整特征列表
+            }) 
+        traj['mol_feature'] = self._get_mol_features(traj)  # 分子锚点相关类型（单键锚点数， 双键锚点数， 单原子稠合点数， 双原子稠合点数， 三原子稠合点数 未饱和数目） 
+        if gen_3d:
+            try:
+                #print(traj['curr_smiles'])
+                    traj['coordinates'] = self._get_3d_coordinates(traj['atom_ntx'])  # 原子坐标，后处理更佳，速度相对慢
+                    traj['cg_coordinates'] = self._get_coarsegrained_coordinates(traj), # 粗粒化3d信息 )
+            except:
+                print('no 3d conformation found!')
+            return traj
+        else:
+            _traj = (intermediate_idx, traj['curr_smiles']) 
+            return _traj 
+    
+    # ==================================================
+    #        main function（顶层），调用内部函数
+    # ==================================================
+    def _extract_donor_docking_info(self, token: str) -> str:
+        """给体锚点数目，给体锚点类型最大值，是否为环"""
+        smi = token.split('_')[0]
+        donor_anchor = token.split('donor')[-1][1:].split('_')
+        num_anchor = len(donor_anchor) 
+        max_anchor_type = max([int(anchor.split('*')[1]) for anchor in donor_anchor]) 
+        mol = Chem.MolFromSmiles(smi)
+        ring_flag = 1 if mol.GetRingInfo().NumRings() > 0 else 0
+        return str(num_anchor) + '_' + str(max_anchor_type) + '_' + str(ring_flag)
+
+    def _graph_connectivity_check(self, G: nx.Graph, remove_node_idx: int) -> bool:
+        """检查去除某个节点后，图是否连通"""
+        G_copy = copy.deepcopy(G)
+        G_copy.remove_node(remove_node_idx)
+        return nx.is_connected(G_copy)
+
+    def _Filt_token(self, tokens: List) -> List:
+        remain_tokens = []
+        # 判断token类型 
+        token_type = 0 # 连接非环 
+
+        for token in tokens:
+            if len(token[1]) == 1 and token[1][0] != token[2][0]: # 连接锚点 
+                if token[3] == 1:
+                    token_type = 1 
+            else:
+                token_type = 2; break
+
+        if token_type == 2 or token_type == 0:
+            return tokens 
+        elif token_type == 1:
+            for token in tokens:
+                if len(token[1]) == 1 and token[1][0] != token[2][0] and token[3] == 1: # 连接锚点且为环类官能团 
+                    remain_tokens.append(token)
+            return remain_tokens  
+
+
+    def _Compute_pf(self, next_tokens_fp: List) -> float:
+        """计算正向概率: 相同优先级锚点，概率均等"""
+        return 1. / len(next_tokens_fp) if len(next_tokens_fp) > 0 else 1.0
+
+    def _Compute_pb(self, next_token: str, history_tokens: List, intermediate_cg_idx: List[Tuple], cg_edge: List) -> float:
+        """计算反向概率: 在已有CG图中，能被合法移除且docking_type匹配的节点数的倒数"""
+        # 提取token 类型 
+        docking_type_k = self._extract_donor_docking_info(next_token)
+        history_tokens = [self._extract_donor_docking_info(token) for token in history_tokens] 
+        history_tokens = ['2_3_1'] + list(history_tokens) # 初始token必然为环，双稠合
+        _candidate_ids = [idx for idx, token in enumerate(history_tokens)
+                          if token == docking_type_k]
+        
+        # 判断去除后是否会造成分子图无法连接
+        fungmg_G = nx.Graph()
+        fungmg_G.add_nodes_from(np.arange(len(intermediate_cg_idx)))
+        fungmg_G.add_edges_from([(u, v) for u, v, _ in cg_edge])
+        candidate_ids = [idx for idx in _candidate_ids if self._graph_connectivity_check(fungmg_G, idx)]
+        if len(candidate_ids) == 0:
+            return 1.0
+        return 1. / len(candidate_ids)
+
+    def _Multi_Step_Growth(self, funcgroup_ntx: Dict, funcgroup_smiles: str, fungroup_idx: int, target_mol_idx: int, token_choice: int) -> List:
+        # 定义单步轨迹数据： 原子级的数据 & CG级的数据； 原子级的包括：intermediate_ntx; intermediate_cluster
+        # cg级别的： intermediate_funcgroup_idx (官能团idx+ 环/非环标记)-> canonical_smiles; intermediate_funcgroup_edges
+        # 锚点相关的： 原子级的acceptor_anchor (local & global idx + anchor type) 对应的cg级别的（cg_idx + 连接类型）
+        # 3d坐标： 原子坐标 & cg坐标
+        # next token：  token指纹 + 给体锚点指纹
+
+        single_step_trajectories = [] # 在分子生长过程中存储单步轨迹
+        n_step = 0  # 步数累计，达到官能团总数说明目标分子拼接结束
+
+        # 初始化单步生长过程的变量
+        intermediate_ntxs = [funcgroup_ntx,]  # 初始中间体为起始官能团, 中间体: [intermediate_ntx ...]
+        intermediate_clusters = [[tuple([idx for idx, node in funcgroup_ntx.nodes(data=True)])],]  # 中间体第一个cg的idx 组合
+        intermediate_cg_idxs = [[(fungroup_idx, 1),]]  # 初始中间体的(func_idx, 标记为环），后续新增会涉及(func_idx, 0: 标记为非环)
+        # cg的维护 node & edges
+        cg_nodes = [self._calc_cg_node(cg_idx) for cg_idx in intermediate_cg_idxs]  # 初始cg节点信x息
+        cg_features = [self._calc_cg_node_feature(intermediate_ntx, intermediate_cluster) for intermediate_ntx, intermediate_cluster in zip(intermediate_ntxs, intermediate_clusters)] #从原子级的ntx, cluster; 当前分子下cg_idx获取smiles + 特征
+        cg_edges = [[],] # 后续随着cg添加单独维护
+        
+
+
+        while n_step < len(self.target_mol.all_func_group_in_mol):
+            ############ 受体锚点 & next 给体 信息 
+            acceptor_anchors, acceptor_cg_anchors = map(list, zip(*[
+                self._Detect_acceptor_anchors(intermediate_ntx, intermediate_cluster, cg=True) 
+                for intermediate_ntx, intermediate_cluster in zip(
+                    intermediate_ntxs, intermediate_clusters)])) # 所有可能中间体的acceptor anchors
+            
+            ############ 计算pb & pf 
+            # state 0 pb = 1.0; pf 1/n
+            # state final pb = 1/m; pf 1.0  
+            next_tokens_all = [self._Detect_next_token(acceptor_anchor, intermediate_cg_idx) for acceptor_anchor, intermediate_cg_idx in zip(acceptor_anchors, intermediate_cg_idxs)]
+            # 若为连接类的环，需要过滤  
+            next_tokens_all_filted = [self._Filt_token(tokens) for tokens in next_tokens_all]  
+            # 计算pf  
+            pf_values = [self._Compute_pf(tokens) for tokens in next_tokens_all_filted]  
+            # 保留全量受体锚点信息（所有可能锚点，未经 token_choice 截断），供后续任意中间体部分生成使用
+            acceptor_anchors_original = [list(anchors) for anchors in acceptor_anchors]
+            acceptor_cg_anchors_original = [list(cg_anchors) for cg_anchors in acceptor_cg_anchors]
+
+            curr_token_choice = [min(token_choice, len(acceptor_anchor) - 1) for acceptor_anchor in acceptor_anchors]
+            
+            
+            if curr_token_choice[0] > -1: 
+                acceptor_anchors = [[acceptor_anchor[_curr_token_choice]] for acceptor_anchor, _curr_token_choice in zip(acceptor_anchors, curr_token_choice)]
+                acceptor_cg_anchors = [[acceptor_cg_anchor[_curr_token_choice]] for acceptor_cg_anchor, _curr_token_choice in zip(acceptor_cg_anchors, curr_token_choice)]
+            # 当前分子环境下的token获取
+            next_tokens = [self._Detect_next_token(acceptor_anchor, intermediate_cg_idx) for acceptor_anchor, intermediate_cg_idx in zip(acceptor_anchors, intermediate_cg_idxs)]
+            # token的指纹获取
+            next_tokens_fp = [self._Calc_fp(_tokens) for _tokens in next_tokens]
+            # 基于全量锚点（original）计算对应的 next_tokens 及其指纹，保留完整候选信息
+            next_tokens_original = [self._Detect_next_token(anchors_orig, intermediate_cg_idx) for anchors_orig, intermediate_cg_idx in zip(acceptor_anchors_original, intermediate_cg_idxs)]
+            next_tokens_fp_original = [self._Calc_fp(_tokens) for _tokens in next_tokens_original]
+            
+            # 基于next_tokens 计算 pb  
+            
+
+            if len(cg_edges[0]) == 0: 
+                pb_values = [[1.0]]  # 当前没有合法的token可选，反向概率为1.0
+            else:
+                history_tokens = [single_traj['next_donor_token_fp'][0] for single_traj in single_step_trajectories]  # 已经选择过的token指纹历史 
+                pb_values = [[self._Compute_pb(history_tokens[-1], history_tokens, intermediate_cg_idxs[0], cg_edges[0])]] 
+                            
+            # 给受体信息汇总
+            infors = zip(
+                intermediate_ntxs, intermediate_clusters, #原子信息
+                acceptor_anchors, acceptor_cg_anchors, #锚点信息（经 token_choice 截断后）
+                acceptor_anchors_original, acceptor_cg_anchors_original, #锚点信息（全量原始）
+                next_tokens, next_tokens_fp, pf_values, pb_values, #token信息 & 正向概率 & 反向概率
+                next_tokens_original, next_tokens_fp_original, #全量锚点对应的token & 指纹
+                cg_nodes, cg_edges, cg_features # cg信息
+            )
+
+            _single_step_trajectory = [
+                {'target_mol_idx': target_mol_idx,
+                 'next_donor_token_fp': token_fp, # token 指纹（token_choice 截断后）
+                 'next_donor_token': token, # token 列表（token_choice 截断后）
+                 'anchor_atom_index': [_anchor[0] for _anchor in anchors],
+                 'acceptor_anchor_fp': [self._calc_anchor_fp(_anchor[0], ntx.nodes(data=True)) for _anchor in anchors],  # acceptor anchor fp
+                 'anchor_fg_index': [_cg_anchor[0] for _cg_anchor in cg_anchors], # anchor & cg_anchor  idx
+                 # 原始全量锚点信息（未经 token_choice 截断），供任意中间体部分生成时恢复完整候选
+                 'anchor_atom_index_original': [_anchor[0] for _anchor in anchors_orig], # 全量原子级锚点 idx
+                 'anchor_fg_index_original': [_cg_anchor[0] for _cg_anchor in cg_anchors_orig], # 全量 CG 级锚点 idx
+                 'next_donor_token_fp_original': token_fp_orig, # 全量锚点对应的 token 指纹列表
+                 'acceptor_anchor_fp_original': [self._calc_anchor_fp(_anchor[0], ntx.nodes(data=True)) for _anchor in anchors_orig],  # 全量受体锚点 fp
+                 'atom_ntx': ntx, # 原子级中间体图
+                 'cg_cluster': cluster, # 中间体cg的原子索引
+                 'curr_smiles': self._ntx_2_smiles(ntx), # 当前中间体smiles, 若相同则视为冗余，后续去除
+                 'cg_node': cg_node,
+                 'cg_node_feature': cg_feature,
+                 'cg_edge': cg_edge, # cg信息
+                 'pf': pf, # 正向概率
+                 'pb': pb[0], # 反向概率
+                } for ntx, cluster, anchors, cg_anchors, anchors_orig, cg_anchors_orig, token, token_fp, pf, pb, token_orig, token_fp_orig, cg_node, cg_edge, cg_feature in infors
+            ]
+
+            
+
+            single_step_trajectories.extend(_single_step_trajectory)  # 记录单步轨迹信息
+
+
+            ########## 基于给体 & 受体 生成 next 中间体 （原子级，分子级信息）
+            if len(curr_token_choice) == 1 and curr_token_choice[0] == -1:
+                n_step += 1 
+                continue  # 当前没有合法的token可选，直接进入下一轮，直到完成整个官能团的生长
+            n_step += 1   
+            
+            results = [
+                self._Grow_mol(ntx, cluster, cg_idx, token, accpetor_anchor)
+                for ntx, cluster, cg_idx, token, accpetor_anchor in zip(
+                    intermediate_ntxs, intermediate_clusters, intermediate_cg_idxs, next_tokens, acceptor_anchors) 
+                ]
+            intermediate_ntxs, intermediate_clusters, intermediate_cg_idxs = map(list, zip(*results))  # 更新原子级中间体列表 
+            # 更新cg节点 & 边 & 特征  
+            cg_nodes = [self._Calc_cg_node(cg_idx) for cg_idx in intermediate_cg_idxs]  # 更新cg节点信息  
+            cg_features = [self._Calc_cg_node_feature(intermediate_ntx, intermediate_cluster) for intermediate_ntx, intermediate_cluster in zip(intermediate_ntxs, intermediate_clusters)] #从原子级的ntx, cluster; 当前分子下cg_idx获取smiles + 特征
+            cg_edges = [self._Calc_cg_edge(acceptor_cg_anchor, cg_edge) for acceptor_cg_anchor, cg_edge in zip(acceptor_cg_anchors, cg_edges)] # 更新cg边信息 
+            
+            (intermediate_ntxs, intermediate_clusters, intermediate_cg_idxs, cg_nodes, cg_edges, cg_features) = (
+                list(chain.from_iterable(intermediate_ntxs)),
+                list(chain.from_iterable(intermediate_clusters)),
+                list(chain.from_iterable(intermediate_cg_idxs)),
+                list(chain.from_iterable(cg_nodes)),
+                list(chain.from_iterable(cg_edges)),
+                list(chain.from_iterable(cg_features))
+            )
+        return single_step_trajectories 
+
+
+    def _Build_Traj_Lib_3d(self, save_pth: str, token_choice: int) -> None:
+        '''
+        需要额外的删除冗余数据, 随机从不同的smiles中采样20条数据, 后续可能避开已经出现的smiles   
+        '''
+        Traj_data = []
+
+        for idx, traj in enumerate(self.full_step_trajectories):
+            traj = [self._Update_traj(_traj, idx, gen_3d=True) for _traj in traj] # 单条轨迹
+            Traj_data.append(traj) # 不同官能团起始的轨迹
+        if all([len(traj) > 0 for traj in Traj_data]):
+            #with open('/fs_mol/zhengcheng/fs_users/spectrum_develop/Chem-MLM/moiety_language/frame_0/traj.pkl','wb') as f:
+            with open(f'{save_pth}/traj_{token_choice}.pkl', 'wb') as f:
+                pickle.dump(Traj_data, f) # 提取ntx文件后，直接保存 
+            return Traj_data
+        else:
+            return [] 
+       
+
+    def Token_Trajectory_Flow(self, mol: rdkit.Chem.Mol, funcgroup_data: Dict, save_pth: str, target_mol_idx: int, token_choice : int = 0) -> List:  
+        '''调用主流程，基于目标分子 & donor token vocab 生成token trajectory -> 当前分子原子级&官能团级ntx图，3D坐标数组，受体原子级ntx，给体token id'''
+        self._construct_global_context(mol, funcgroup_data) # 初始化target mol & func group data 
+        # 还原分子生长过程，保留每一步的中间体信息 & 下一步 token 信息 
+        # 返回1. 目标分子下的token id 2. 化学允许的所有id (除了单原子外，其他原子类型必须匹配，若有双键，需要单原子也有) 
+        # 每次只生成一条轨迹, 按min(token_choice, max_choice)选择token  
+        for fungroup_idx, (funcgroup_ntx, funcgroup_smiles) in enumerate(zip(self.funcgroup_data['funcgroup_withring_ntx'], self.funcgroup_data['funcgroup_smiles_withring'])):
+            #try:
+            self.full_step_trajectories.append(
+                    self._Multi_Step_Growth(funcgroup_ntx, funcgroup_smiles, fungroup_idx, target_mol_idx, token_choice)
+                )
+
+            #except:
+            #    print(f'Error in processing funcgroup_idx {fungroup_idx}, skipping this funcgroup.')
+
+        self._Build_Traj_Lib_3d(save_pth, token_choice) 
+        return self.full_step_trajectories 
+
 
 
 if __name__ == "__main__":
@@ -1693,144 +2172,12 @@ if __name__ == "__main__":
             if valance > 4:
                 return False
         return True
-
-
-    # 官能团分解测试
-    # smi = 'O=C/C=C/c1ccc2c(c1)c1cccc3c1n2-c1cc(N(c2ccccc2)c2ccccc2)cc2c1B3c1cc3c(cc1N2c1ccccc1)N(c1ccccc1)c1cc(N(c2ccccc2)c2ccccc2)cc2c1B3c1cccc3c4c(C5CC/C(=C6\\CCC7(CCCC7)C6)C5)cccc4n-2c13'
     
-    # mol = Chem.MolFromSmiles(smi) 
-    # funcgroup_decomposer = FuncGroup_Decomposer()
-    # mol_data = funcgroup_decomposer.decompose(mol)
-    # save_pth = '/fs_mol/zhengcheng/fs_users/spectrum_develop/unimol/utils/ntx.pkl'
-    # with open(save_pth, 'wb') as fp:
-    #     pickle.dump(mol_data, fp)
-    # a = 1 
-
-    # 测试tokenizer  
-    # smi = 'O=C/C=C/c1ccc2c(c1)c1cccc3c1n2-c1cc(N(c2ccccc2)c2ccccc2)cc2c1B3c1cc3c(cc1N2c1ccccc1)N(c1ccccc1)c1cc(N(c2ccccc2)c2ccccc2)cc2c1B3c1cccc3c4c(C5CC/C(=C6\\CCC7(CCCC7)C6)C5)cccc4n-2c13'
-    # mol = Chem.MolFromSmiles(smi) 
-    # funcgroup_pth = '/fs_mol/zhengcheng/fs_users/spectrum_develop/unimol/utils/ntx.pkl'
-    # with open(funcgroup_pth, 'rb') as fp:
-    #     funcgroup_data = pickle.load(fp)
-    # save_pth = '/fs_mol/zhengcheng/fs_users/spectrum_develop/unimol/utils/token_vocab.pkl' 
-    # tokenizer = FuncGroup_Tokenizer()
-    # tokenizer.Tokenize_Flow(mol, funcgroup_data, save_pth)
-    # a = 1 
-
-
-    # 测试donor token 收集 
-    smi = 'CC(C)(C)C1=CC2=C3N4C5=C6C(N(C7=C8N9C%10=C7C=CC(C(C)(C)C)=C%10C%11=C9C=CC=C%11)C%12=C8C=C(C(C)(C)C)C=C%12B6C3=C1)=CC=C5[Si]%13(C(C=C(C(C)(C)C)C=C%14)=C%14C%15=C%13C=C(C(C)(C)C)C=C%15)C%16=CC(C(C)(C)C)=CC2=C4%16'
-    mol = Chem.MolFromSmiles(smi)  
-    funcgroup_decomposer = FuncGroup_Decomposer()
-    funcgroup_token_traj = Token_Trajectory_Generator() 
-    funcgroup_data = funcgroup_decomposer.decompose(mol)
-    funcgroup_token_traj.Token_Trajectory_Flow(mol, funcgroup_data, './', 0, max_mol_num=50)  
-
-    
-    # donor_token_pth =  '/fs_mol/zhengcheng/fs_users/spectrum_develop/unimol/utils/donor_vocab.pkl'
-    # with open(donor_token_pth, 'rb') as fp:
-    #     donor_token_data = pickle.load(fp)  
-    
-    # acceptor_token_pth = '/fs_mol/zhengcheng/fs_users/spectrum_develop/unimol/utils/acceptor_vocab.pkl'
-    # with open(acceptor_token_pth, 'rb') as fp:
-    #     acceptor_token_data = pickle.load(fp) 
-
-    # funcgroup_pth = '/fs_mol/zhengcheng/fs_users/spectrum_develop/unimol/utils/ntx.pkl' 
-    # with open(funcgroup_pth, 'rb') as fp:
-    #     funcgroup_data = pickle.load(fp) 
-
-    # save_pth = '/fs_mol/zhengcheng/fs_users/spectrum_develop/unimol/utils/single_step_trajectory.pkl' 
-    # Token_Trajectory_Generator = Token_Trajectory_Generator(donor_token_pth, acceptor_token_pth) 
-    # Token_Trajectory_Generator.Token_Trajectory_Flow(mol, funcgroup_data, save_pth, target_mol_idx=0) 
-    
-    # print('Finished!')
-
-    # 测试acceptor mol + donor func group 轨迹收集  
-
-    # 测试整条轨迹生长 
-    #Mol_Grower = Mol_Grower(donor_pth='/fs_mol/zhengcheng/fs_users/spectrum_develop/unimol/utils/donor_vocab.pkl')  
-    
-    
-    
-    def Donor_Token_Generation_workflow(f_pth, n_start=0, n_end=-1):
-        # with open(f'{f_pth}/smi.pkl','rb') as f:
-        #     smis = pickle.load(f) # 获取smiles结构 
-        # smis = smis[n_start:n_end] if n_end!=-1 else smis[n_start:]
-        smi = 'O=C/C=C/c1ccc2c(c1)c1cccc3c1n2-c1cc(N(c2ccccc2)c2ccccc2)cc2c1B3c1cc3c(cc1N2c1ccccc1)N(c1ccccc1)c1cc(N(c2ccccc2)c2ccccc2)cc2c1B3c1cccc3c4c(C5CC/C(=C6\\CCC7(CCCC7)C6)C5)cccc4n-2c13'
-        mol = Chem.MolFromSmiles(smi)
-        Chem.SanitizeMol(mol)
-        smis = [Chem.MolToSmiles(mol, canonical=True), ]  # 测试单个分子
-
-        funcgroup_decomposer = FuncGroup_Decomposer() 
-        funcgroup_token_traj = Token_Trajectory_Generator()  
-        for idx, smi in enumerate(smis):
-            if idx < 0:
-                continue
-            #signal.alarm(3000)  # 设置超时时间为300秒 
-            # try:
-            mol = Chem.MolFromSmiles(smi)
-            mol1 = Chem.MolFromSmiles(smi)  # 备份分子，防止后续修改
-            #Chem.SanitizeMol(mol1)
-            mol1 = Chem.AddHs(mol1)
-            AllChem.EmbedMolecule(mol1, randomSeed=0xf00d)
-            Chem.MolToMolFile(mol1, f'mol_{idx}.sdf')
-            #if not check_valance(mol1):
-            #    print(f'Valance Error: {smi}')
-            #    continue  
-            # !!!! 全局变量存在累积存储， 可采用signal计时，超时任务直接结束 
-            
-            funcgroup_data = funcgroup_decomposer.decompose(mol)  # 分解分子 
-            funcgroup_token_traj.Token_Trajectory_Flow(mol, funcgroup_data, f'{f_pth}/token_traj_{idx}.pkl', idx, max_mol_num=500)  
-            #except TimeoutException:
-            #    print(f'Timeout Error at idx {idx}, smi: {smi}')
-            #    continue
-            # except Exception as e:
-            #     print(f'Error at idx {idx}, smi: {smi}, error msg: {e}')
-            #     continue
-            # finally:
-            #     signal.alarm(0)  # 取消闹钟 
-            
-    # tadf测试
-    #Donor_Token_Generation_workflow(f_pth = '/fs_mol/zhengcheng/fs_users/spectrum_develop/Chem-MLM/tests', n_start=0, n_end=100) 
-    
-    # 染料测试 
-    #Donor_Token_Generation_workflow(f_pth = '/fs_mol/zhengcheng/fs_projects/electronic_spectrum/smis_data/dye', n_start=0, n_end=100)
-
-    # 激光测试 
-    #Donor_Token_Generation_workflow(f_pth = '/fs_mol/zhengcheng/fs_projects/electronic_spectrum/smis_data/laser', n_start=0, n_end=100)
-
-    # opv测试
-    #Donor_Token_Generation_workflow(f_pth = '/fs_mol/zhengcheng/fs_projects/electronic_spectrum/smis_data/opv', n_start=0, n_end=100)
-
-    # 预训练数据测试 
-    #Donor_Token_Generation_workflow(f_pth = '/fs_mol/zhengcheng/fs_projects/electronic_spectrum/smis_data/pretrain', n_start=0, n_end=5000)
-    # mrtadf测试 
-    #Donor_Token_Generation_workflow(f_pth = '/fs_mol/zhengcheng/fs_projects/electronic_spectrum/smis_data/mrtadf', n_start=0, n_end=100)
-
-    # 奇异token测试 
-#     test_data = {'smi': 'C1=COC=CN1',
-#  'smi_noncanonical': 'C1=COC=CN1',
-#  'atoms': [(6, 5, 2, 3, 3, 4),
-#   (6, 3, 2, 3, 3, 4),
-#   (8, 0, 2, 2, 2, 2),
-#   (6, 3, 2, 3, 3, 4),
-#   (6, 3, 2, 3, 3, 4),
-#   (7, 3, 2, 2, 3, 3)],
-#  'curr_donor_anchors': (0, 5),
-#  'anchor_id': 'allanchor_0*5*3*4*6_1*3*3*4*6_2*0*2*2*8_3*3*3*4*6_4*3*3*4*6_5*3*2*3*7_donor_0*5*3*4*6_1*3*3*4*6',
-#  'bonds': [(0, 1, 2), (0, 5, 1), (1, 2, 1), (2, 3, 1), (3, 4, 2), (4, 5, 1)]}
-
-#     # 生成ntx 
-#     donor_anchor_idx = test_data['curr_donor_anchors']
-#     ntx = nx.Graph()
-#     for idx, atom in enumerate(test_data['atoms']):
-#         ntx.add_node(idx, Z=atom[0], degree_in_funcgroup=atom[2], valence_in_funcgroup=atom[3], degree_in_mol=atom[4], valence_in_mol=atom[5], anchor=atom[1])
-#     for bond in test_data['bonds']:
-#         ntx.add_edge(bond[0], bond[1], bond_type=bond[2])
-    
-#     FuncGroup_Tokenizer_instance = FuncGroup_Tokenizer()
-#     sorted_feature, canonical_donor_anchor_idx = FuncGroup_Tokenizer_instance._Move_anchor_forward(ntx, donor_anchor_idx)
-#     candidate = FuncGroup_Tokenizer_instance._Move_donor_anchor_forward(canonical_donor_anchor_idx, sorted_feature)    
-
-
-
+    out_pth = './frame_0/traj_0.pkl'
+    token_choice = 0 
+    mol = Chem.MolFromSmiles('O=c1c2cc3c(cc2c2c(c1=O)cc1c(c2)c(=O)c2c1cccc2)[se]c1c(c3=O)cccc1')
+    funcgroup_decomposer = FuncGroup_Decomposer() 
+    funcgroup_token_traj = Full_Token_Trajectory_Generator()  
+    funcgroup_data = funcgroup_decomposer.decompose(mol) 
+    mol_idx = os.path.dirname(out_pth).split('_')[-1] 
+    funcgroup_token_traj.Token_Trajectory_Flow(mol, funcgroup_data, f'{os.path.dirname(out_pth)}', int(mol_idx), token_choice) 

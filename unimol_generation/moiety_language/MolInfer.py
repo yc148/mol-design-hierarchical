@@ -2,17 +2,11 @@ from typing import List, Tuple, Dict, Any, Optional
 from dataclasses import dataclass, field
 import multiprocessing 
 import sys 
-from pathlib import Path
+import os
+import importlib
 # load unimol_spec & unimol_gen  
-_THIS_DIR = Path(__file__).resolve().parent
-_REPO_ROOT = _THIS_DIR.parents[1]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
 import unimol 
 import unimol_generation  
-import unimol_generation.tasks
-import unimol_generation.models
 # load unicore  
 import torch 
 from unicore import checkpoint_utils, tasks, distributed_utils, utils 
@@ -38,17 +32,13 @@ from unicore.data import (
 
 from unimol.data import (
     KeyDataset,
-    #MaskPointsDataset,
     ConformerSampleDataset,
     DistanceDataset,
-    #CMDataset,
     EdgeTypeDataset,
     PrependAndAppend2DDataset,
     RightPadDatasetCoord,
-    #ConformerSamplePairDataset,
     RemoveHydrogenDataset,
     CroppingDataset,
-    #NormalizeDataset,
 )
 
 from unimol_generation.data import (
@@ -69,6 +59,65 @@ import torch.nn.functional as F
 
 from scipy.signal import find_peaks, peak_widths
 from scipy.interpolate import interp1d 
+
+
+def _ensure_spec_registry_loaded() -> None:
+    """Ensure task/model registrations required by spectrum predictor are available."""
+    try:
+        from unicore.tasks import TASK_REGISTRY
+        from unicore.models import MODEL_REGISTRY
+
+        if "mol_finetune_spec" not in TASK_REGISTRY:
+            importlib.import_module("unimol_generation.tasks.unimol_finetune_spec")
+        if "unimol_spec" not in MODEL_REGISTRY:
+            importlib.import_module("unimol_generation.models.unimol_spec")
+
+        if "mol_finetune_spec" not in TASK_REGISTRY:
+            raise RuntimeError("task 'mol_finetune_spec' is still not registered")
+        if "unimol_spec" not in MODEL_REGISTRY:
+            raise RuntimeError("model 'unimol_spec' is still not registered")
+    except Exception as exc:
+        raise RuntimeError(
+            "Failed to ensure unimol_spec registry modules (task/model). "
+            "Please ensure unimol_generation task/model modules are available and conflict-free. "
+            f"Original error: {exc}"
+        ) from exc
+
+
+def _resolve_task_args_with_dict(args: Any, dict_path: Optional[str]) -> Any:
+    """Force task args to use the specified dictionary path for setup_task."""
+    if not dict_path:
+        return args
+
+    resolved = os.path.abspath(dict_path)
+    dict_dir = os.path.dirname(resolved)
+    dict_name = os.path.basename(resolved)
+
+    args.dict_name = dict_name
+    task_name = str(getattr(args, "task_name", "") or "")
+    if task_name and os.path.basename(dict_dir) == task_name:
+        args.data = os.path.dirname(dict_dir)
+        args.task_name = task_name
+    else:
+        # Keep setup_task path join valid: os.path.join(data, task_name, dict_name) -> dict_dir/dict_name
+        args.data = dict_dir
+        args.task_name = ""
+
+    print(
+        f"[PropertyPredictor] force dict path: {resolved} "
+        f"(data={args.data}, task_name={args.task_name}, dict_name={args.dict_name})"
+    )
+    return args
+
+
+def _ensure_mask_token(dictionary: Optional[Dictionary]) -> Optional[Dictionary]:
+    """Make sure dictionary includes [MASK] so vocab-dependent weights match checkpoint."""
+    if dictionary is None:
+        return None
+    indices = getattr(dictionary, "indices", {})
+    if "[MASK]" not in indices:
+        dictionary.add_symbol("[MASK]", is_special=True)
+    return dictionary
 
 class NumpyDataset:
     ''' 简单的numpy数据集类，用于存储分子坐标和原子种类信息 给 graph former 使用
@@ -234,103 +283,6 @@ class NumpyDataset_for_ARG_Batch:
         }
 
 
-DEFAULT_PROPERTY_SPECTRUM_MIN = 1.5
-DEFAULT_PROPERTY_SPECTRUM_MAX = 10.0
-DEFAULT_PROPERTY_SPECTRUM_POINTS = 181
-
-
-def _get_checkpoint_arg(args, names, default=None):
-    for name in names:
-        if hasattr(args, name):
-            value = getattr(args, name)
-            if value is not None:
-                return value
-    return default
-
-
-def _resolve_property_spectrum_config(args, spectrum_min=None, spectrum_max=None, interpolate_points=None):
-    resolved_min = spectrum_min
-    if resolved_min is None:
-        resolved_min = _get_checkpoint_arg(
-            args,
-            ["spectrum_min", "spectrum_x_min", "property_spectrum_min", "reward_spectrum_min"],
-            DEFAULT_PROPERTY_SPECTRUM_MIN,
-        )
-
-    resolved_max = spectrum_max
-    if resolved_max is None:
-        resolved_max = _get_checkpoint_arg(
-            args,
-            ["spectrum_max", "spectrum_x_max", "property_spectrum_max", "reward_spectrum_max"],
-            DEFAULT_PROPERTY_SPECTRUM_MAX,
-        )
-
-    checkpoint_points = _get_checkpoint_arg(
-        args,
-        ["interpolate_points", "spectrum_points", "property_spectrum_points", "num_classes"],
-        None,
-    )
-    if checkpoint_points is None:
-        if interpolate_points is None:
-            raise ValueError(
-                "Property predictor checkpoint is missing spectrum dimension metadata; expected one of "
-                "interpolate_points, spectrum_points, property_spectrum_points, or num_classes"
-            )
-        resolved_points = interpolate_points
-    else:
-        checkpoint_points = int(checkpoint_points)
-        if interpolate_points is not None and int(interpolate_points) != checkpoint_points:
-            raise ValueError(
-                f"Property predictor spectrum dimension mismatch: checkpoint={checkpoint_points}, "
-                f"requested={int(interpolate_points)}"
-            )
-        resolved_points = checkpoint_points
-
-    resolved_points = max(int(resolved_points), 1)
-    return float(resolved_min), float(resolved_max), resolved_points
-
-
-def load_property_spectrum_config(model_pth: str, spectrum_min=None, spectrum_max=None, interpolate_points=None):
-    state = checkpoint_utils.load_checkpoint_to_cpu(model_pth)
-    args = state["args"]
-    return _resolve_property_spectrum_config(
-        args,
-        spectrum_min=spectrum_min,
-        spectrum_max=spectrum_max,
-        interpolate_points=interpolate_points,
-    )
-
-
-def _prepare_checkpoint_args(
-    args,
-    dict_path: Optional[str] = None,
-    pretrain_model_path: Optional[str] = None,
-    clear_finetune_mol_model: bool = False,
-):
-    if getattr(args, "user_dir", None) is None:
-        setattr(args, "user_dir", str(_REPO_ROOT))
-
-    if dict_path:
-        resolved_dict_path = Path(dict_path).expanduser().resolve()
-        setattr(args, "data", str(resolved_dict_path.parent))
-        setattr(args, "task_name", "")
-        setattr(args, "dict_name", resolved_dict_path.name)
-
-    if clear_finetune_mol_model:
-        setattr(args, "finetune_mol_model", None)
-
-    if pretrain_model_path:
-        resolved_pretrain_model_path = Path(pretrain_model_path).expanduser().resolve()
-        setattr(args, "finetune_mol_model", str(resolved_pretrain_model_path))
-
-    try:
-        utils.import_user_module(args)
-    except Exception:
-        pass
-
-    return args
-
-
 # ==========================
 # Predictor 接口类（实际实现在外部）
 # ==========================
@@ -341,9 +293,8 @@ class Property_Predictor(object):
     def __init__(self, model_pth: str, use_cuda: bool = True, use_fp16: bool = False,
                  dictionary: Dictionary = None, mean=0.0, std=1.0,
                  dict_path: Optional[str] = None,
-                 pretrain_model_path: Optional[str] = None,
-                 spectrum_min: Optional[float] = None, spectrum_max: Optional[float] = None,
-                 interpolate_points: Optional[int] = None):
+                 spectrum_min: float = 1.5, spectrum_max: float = 6.2,
+                 interpolate_points: int = 100):
         '''加载预训练的 unimol_spec 模型
 
         Args:
@@ -353,23 +304,27 @@ class Property_Predictor(object):
             dictionary: Token dictionary (if None, use task.dictionary)
             mean: Normalization mean (can be overridden by task.mean)
             std: Normalization std (can be overridden by task.std)
-            dict_path: Explicit atom dictionary path used to override checkpoint-internal task dictionary settings
-            pretrain_model_path: Explicit backbone/pretrain checkpoint path; if None, do not use checkpoint-internal finetune_mol_model path
             spectrum_min: Minimum wavelength/energy of spectrum
             spectrum_max: Maximum wavelength/energy of spectrum
-            interpolate_points: Number of points for spectrum interpolation
+            interpolate_points: Number of points for spectrum interpolation (default: 100)
         '''
         # Load checkpoint
         state = checkpoint_utils.load_checkpoint_to_cpu(model_pth)
-        self.args = _prepare_checkpoint_args(
-            state['args'],
-            dict_path=dict_path,
-            pretrain_model_path=pretrain_model_path,
-            clear_finetune_mol_model=True,
-        )
+        self.args = state['args']
+
+        _ensure_spec_registry_loaded()
+
+        effective_dict_path = os.path.abspath(dict_path) if dict_path else None
+        if effective_dict_path:
+            self.args = _resolve_task_args_with_dict(self.args, effective_dict_path)
+            if dictionary is None:
+                dictionary = Dictionary.load(effective_dict_path)
+        dictionary = _ensure_mask_token(dictionary)
 
         # Setup task
         self.task = tasks.setup_task(self.args)
+        if dictionary is not None:
+            self.task.dictionary = dictionary
 
         # Build model
         model = self.task.build_model(self.args)
@@ -377,11 +332,11 @@ class Property_Predictor(object):
         self.model = model
 
         # Store configuration
-        self.use_cuda = bool(use_cuda and torch.cuda.is_available())
+        self.use_cuda = use_cuda
         self.use_fp16 = use_fp16
 
         # Move model to device and set precision
-        if self.use_cuda:
+        if use_cuda:
             self.model.cuda()
         if use_fp16:
             self.model.half()
@@ -397,20 +352,12 @@ class Property_Predictor(object):
         self.std = std
 
         self.seed = 42  # 固定随机种子
-        self.max_atoms = getattr(self.args, 'max_atoms', 512)
+        self.max_atoms = 512
 
         # 光谱范围
-        self.spectrum_min, self.spectrum_max, self.interpolate_points = _resolve_property_spectrum_config(
-            self.args,
-            spectrum_min=spectrum_min,
-            spectrum_max=spectrum_max,
-            interpolate_points=interpolate_points,
-        )
-        self.classification_head_name = getattr(self.args, "classification_head_name", None)
-        print(
-            "[PropertyPredictor] spectrum config: "
-            f"min={self.spectrum_min:.4f}, max={self.spectrum_max:.4f}, points={self.interpolate_points}"
-        )
+        self.spectrum_min = spectrum_min
+        self.spectrum_max = spectrum_max
+        self.interpolate_points = interpolate_points  # 插值点数 
     
     def _load_dataset(self, coords: List[np.ndarray], species: List[List[str]]) -> Any:
         '''加载数据集，支持批量处理多个分子
@@ -431,7 +378,15 @@ class Property_Predictor(object):
         def PrependAndAppend(dataset, pre_token, app_token):
             dataset = PrependTokenDataset(dataset, pre_token)
             return AppendTokenDataset(dataset, app_token)
-        dataset = RemoveHydrogenDataset(dataset, 'atoms', 'coordinates', False, False)
+        remove_hydrogen = bool(getattr(self.args, "remove_hydrogen", False))
+        remove_polar_hydrogen = bool(getattr(self.args, "remove_polar_hydrogen", False))
+        dataset = RemoveHydrogenDataset(
+            dataset,
+            'atoms',
+            'coordinates',
+            remove_hydrogen,
+            remove_polar_hydrogen,
+        )
         dataset = CroppingDataset(dataset, self.seed, 'atoms', 'coordinates', self.max_atoms)
         src_dataset = KeyDataset(dataset, 'atoms')
         src_dataset = TokenizeDataset(src_dataset, self.dictionary, max_seq_len=self.max_atoms)
@@ -470,6 +425,30 @@ class Property_Predictor(object):
             }
         )
         return nest_dataset 
+
+    def _interpolate_spectrum(self, spectrum_y: np.ndarray, target_points: int = 100) -> np.ndarray:
+        '''对光谱进行插值，返回等间隔的100个点
+
+        Args:
+            spectrum_y: 原始光谱数据 [N]
+            target_points: 目标插值点数量 (default: 100)
+
+        Returns:
+            插值后的光谱数据 [target_points]
+        '''
+        # 原始x坐标 (基于 spectrum_min 和 spectrum_max)
+        original_x = np.linspace(self.spectrum_min, self.spectrum_max, num=len(spectrum_y))
+
+        # 创建插值函数 (使用三次样条插值)
+        interpolator = interp1d(original_x, spectrum_y, kind='cubic', bounds_error=False, fill_value='extrapolate')
+
+        # 生成新的等间隔x坐标
+        new_x = np.linspace(self.spectrum_min, self.spectrum_max, num=target_points)
+
+        # 插值得到新的y值
+        interpolated_y = interpolator(new_x)
+
+        return interpolated_y
 
     def _extract_spectrum_features(self, spectrum_y: np.ndarray) -> Dict:
         '''提取峰位置、峰强度、半峰宽
@@ -520,113 +499,7 @@ class Property_Predictor(object):
 
         return result
 
-    def _forward_model(self, sample):
-        net_input = sample["net_input"]
-        forward_candidates = []
-        if self.classification_head_name is not None:
-            forward_candidates.append({
-                "features_only": True,
-                "classification_head_name": self.classification_head_name,
-            })
-            forward_candidates.append({
-                "classification_head_name": self.classification_head_name,
-            })
-        forward_candidates.append({"features_only": True})
-        forward_candidates.append({})
-
-        last_type_error = None
-        for extra_kwargs in forward_candidates:
-            try:
-                return self.model(**net_input, **extra_kwargs)
-            except TypeError as exc:
-                last_type_error = exc
-
-        if last_type_error is not None:
-            raise last_type_error
-        raise RuntimeError("failed to run property predictor forward")
-
-    def _extract_prediction_tensor(self, net_output):
-        if isinstance(net_output, tuple):
-            return net_output[0]
-        return net_output
-
-    def _maybe_denormalize(self, pred: torch.Tensor) -> torch.Tensor:
-        if hasattr(self.task, 'mean') and hasattr(self.task, 'std'):
-            if self.task.mean is not None and self.task.std is not None:
-                mean_tensor = torch.as_tensor(self.task.mean, device=pred.device, dtype=pred.dtype)
-                std_tensor = torch.as_tensor(self.task.std, device=pred.device, dtype=pred.dtype)
-                pred = pred * std_tensor + mean_tensor
-        return pred
-
-    def _predict_iterator(self, itr) -> np.ndarray:
-        predictions = []
-        self.model.eval()
-
-        with torch.no_grad():
-            for sample in itr:
-                if self.use_cuda:
-                    sample = utils.move_to_cuda(sample)
-
-                net_output = self._forward_model(sample)
-                pred = self._extract_prediction_tensor(net_output)
-                pred = self._maybe_denormalize(pred)
-                predictions.append(pred.float().cpu().numpy())
-
-        if not predictions:
-            return np.zeros((0, self.interpolate_points), dtype=np.float32)
-        return np.concatenate(predictions, axis=0)
-
-    def _format_prediction_result(self, pred: np.ndarray, coords, species) -> Dict[str, Any]:
-        pred = np.asarray(pred, dtype=np.float32).reshape(-1)
-        if pred.size != self.interpolate_points:
-            raise ValueError(
-                f"Property predictor output dimension mismatch: checkpoint={self.interpolate_points}, actual={pred.size}"
-            )
-
-        # Clamp negative intensity to zero to keep CIE integration and peak metrics stable.
-        spectrum = np.clip(pred, a_min=0.0, a_max=None).astype(np.float32, copy=False)
-        if pred.size > 1:
-            properties = self._extract_spectrum_features(spectrum)
-        else:
-            properties = spectrum.tolist()
-
-        return {
-            'predictions': spectrum,
-            'coords': coords,
-            'species': species,
-            'properties': properties,
-        }
-
-    def _load_dataset_batch(self, data_list: List[Dict[str, Any]]) -> NestedDictionaryDataset:
-        dataset = NumpyDataset_for_Spec_Batch(data_list)
-
-        src_tokens_raw = KeyDataset(dataset, "atoms")
-        src_tokens_raw = TokenizeDataset(src_tokens_raw, self.dictionary, max_seq_len=self.max_atoms)
-        src_tokens = PrependTokenDataset(src_tokens_raw, self.dictionary.bos())
-        src_tokens = AppendTokenDataset(src_tokens, self.dictionary.eos())
-
-        src_coord = KeyDataset(dataset, "coordinates")
-        src_coord = ToTorchDataset(src_coord, 'float32')
-        src_coord = PrependAndAppendCoordsDataset(src_coord, 0.0)
-
-        src_distance = DistanceDataset(src_coord)
-        src_distance = RightPadDataset2D(src_distance, pad_idx=0)
-
-        src_edge_type = KeyDataset(dataset, "bonds")
-        src_edge_type = SparseToDenseMatrixDataset(src_edge_type, src_tokens_raw)
-        src_edge_type = PrependAndAppendSquareMatrix(src_edge_type, val=0)
-        src_edge_type = RightPadDataset2D(src_edge_type, pad_idx=0)
-
-        net_input = {
-            "src_tokens": RightPadDataset(src_tokens, pad_idx=self.dictionary.pad()),
-            "src_coord": RightPadDataset2D0(src_coord, pad_idx=0),
-            "src_distance": src_distance,
-            "src_edge_type": src_edge_type,
-        }
-
-        return NestedDictionaryDataset({"net_input": net_input})
-
-    def predict(self, coords: List[np.ndarray], species: List[List[str]], batch_size: int = 8) -> List[Dict[str, Any]]:
+    def predict(self, coords: List[np.ndarray], species: List[List[str]], batch_size: int = 8) -> Dict:
         """预测分子光谱性质
 
         Args:
@@ -635,12 +508,16 @@ class Property_Predictor(object):
             batch_size: Batch size for inference (default: 8)
 
         Returns:
-            List[Dict] with keys:
+            Dict with keys:
                 - 'predictions': numpy array [n_molecules, num_classes]
                 - 'coords': original input coordinates
                 - 'species': original input species
         """
+        # 1. Load dataset
+
         dataset = self._load_dataset(coords, species)
+
+        # 2. Create batch iterator
         itr = self.task.get_batch_iterator(
             dataset=dataset,
             batch_size=batch_size,
@@ -651,171 +528,68 @@ class Property_Predictor(object):
             epoch=1,
         ).next_epoch_itr(shuffle=False)
 
-        predictions = self._predict_iterator(itr)
-        return [
-            self._format_prediction_result(_prediction, _coord, _species)
-            for _prediction, _coord, _species in zip(predictions, coords, species)
-        ]
+        # 3. Set model to eval mode
+        self.model.eval()
+
+        # 4. Run inference
+        predictions = []; properties = []
+        with torch.no_grad():
+            for i, sample in enumerate(itr):
+                # Move to CUDA if needed
+                if self.use_cuda:
+                    sample = utils.move_to_cuda(sample)
+
+                # Forward pass
+                net_output = self.model(
+                    **sample["net_input"],
+                    features_only=True,
+                    classification_head_name=self.args.classification_head_name,
+                )
+
+                # Extract predictions (first element of output tuple)
+                pred = net_output[0]
+
+                # Denormalize if available (from training set statistics)
+                if hasattr(self.task, 'mean') and hasattr(self.task, 'std'):
+                    if self.task.mean is not None and self.task.std is not None:
+                        mean_tensor = torch.tensor(self.task.mean, device=pred.device)
+                        std_tensor = torch.tensor(self.task.std, device=pred.device)
+                        pred = pred * std_tensor + mean_tensor
+
+                # Collect predictions
+                predictions.append(pred.cpu().numpy())
+                properties.append([self._extract_spectrum_features(p) for p in pred.cpu().numpy()])
+        
+
+        # 5. Concatenate all batches
+        predictions = np.concatenate(predictions, axis=0)
+        properties = np.concatenate(properties, axis=0)
+
+        # 6. 对每个预测进行插值，生成等间隔的y值
+        return [{
+            'predictions': self._interpolate_spectrum(_prediction, target_points=self.interpolate_points),
+            'coords': _coord,
+            'species': _species,
+            'properties': _properties,
+        } for _prediction, _coord, _species, _properties in zip(predictions, coords, species, properties)]
 
     def predict_batch(self, data_list: List[Dict[str, Any]], batch_size: int = 8) -> List[Dict[str, Any]]:
+        """兼容在线推理接口：接收 data_list 并批量返回性质预测结果。"""
         if not data_list:
             return []
 
-        dataset = self._load_dataset_batch(data_list)
-        itr = self.task.get_batch_iterator(
-            dataset=dataset,
-            batch_size=batch_size,
-            ignore_invalid_inputs=False,
-            required_batch_size_multiple=1,
-            seed=self.seed,
-            num_workers=0,
-            epoch=1,
-        ).next_epoch_itr(shuffle=False)
+        coords: List[np.ndarray] = []
+        species: List[List[str]] = []
 
-        predictions = self._predict_iterator(itr)
-        return [
-            self._format_prediction_result(pred, data.get('coordinates'), data.get('atoms'))
-            for pred, data in zip(predictions, data_list)
-        ]
+        for item in data_list:
+            coord = np.asarray(item.get("coordinates"), dtype=np.float32)
+            atoms_raw = item.get("atoms", [])
+            atom_symbols = [str(a) for a in atoms_raw]
 
+            coords.append(coord)
+            species.append(atom_symbols)
 
-class NumpyDataset_for_Spec_Batch:
-    """批量样本数据集类，用于双流光谱/性质预测"""
-
-    def __init__(self, data_list: List[Dict[str, Any]]):
-        self.data_list = data_list
-
-    def __len__(self):
-        return len(self.data_list)
-
-    def __getitem__(self, idx):
-        data = self.data_list[idx]
-
-        bonds = data.get('bonds', [])
-        if bonds and len(bonds) > 0:
-            bonds_sparse = (
-                np.array([b[0] for b in bonds]),
-                np.array([b[1] for b in bonds]),
-                np.array([b[2] for b in bonds])
-            )
-        else:
-            bonds_sparse = None
-
-        cg_edge = data.get('cg_edge_type', [])
-        if cg_edge and len(cg_edge) > 0:
-            cg_edge_sparse = (
-                np.array([e[0] for e in cg_edge]),
-                np.array([e[1] for e in cg_edge]),
-                np.array([e[2] for e in cg_edge])
-            )
-        else:
-            cg_edge_sparse = None
-
-        atom_feature = data.get('atom_feature', None)
-        if atom_feature is None:
-            atom_feature = np.zeros(len(data['atoms']), dtype=np.int64)
-
-        return {
-            'atoms': np.array(data['atoms']),
-            'coordinates': data['coordinates'],
-            'atom_feature': atom_feature,
-            'bonds': bonds_sparse,
-            'cg_tokens': data.get('cg_tokens', []),
-            'cg_coordinates': data.get('cg_coordinates', np.zeros((0, 3), dtype=np.float32)),
-            'cg_edge_type': cg_edge_sparse,
-            'funcgroup_feature': data.get('funcgroup_feature', np.zeros((0, 1), dtype=np.int64)),
-        }
-
-
-class DualStreamPropertyPredictor(Property_Predictor):
-    """双流模型的光谱/性质预测器（用于生成过程中的终态评估）"""
-
-    def __init__(self, model_pth: str, use_cuda: bool = True, use_fp16: bool = False,
-                 spectrum_min: Optional[float] = None, spectrum_max: Optional[float] = None,
-                 interpolate_points: Optional[int] = None):
-        super().__init__(
-            model_pth=model_pth,
-            use_cuda=use_cuda,
-            use_fp16=use_fp16,
-            dictionary=None,
-            spectrum_min=spectrum_min,
-            spectrum_max=spectrum_max,
-            interpolate_points=interpolate_points,
-        )
-        self.atom_dict = self.task.dictionary
-        self.fung_dict = self.task.cg_dictionary
-        self.max_cg_tokens = getattr(self.args, 'max_cg_tokens', 64)
-
-    def _load_dataset_batch(self, data_list: List[Dict[str, Any]]) -> NestedDictionaryDataset:
-        dataset = NumpyDataset_for_Spec_Batch(data_list)
-
-        # Atom stream
-        src_tokens_raw = KeyDataset(dataset, "atoms")
-        src_tokens_raw = TokenizeDataset(src_tokens_raw, self.atom_dict, max_seq_len=self.max_atoms)
-        src_tokens = PrependTokenDataset(src_tokens_raw, self.atom_dict.bos())
-        src_tokens = AppendTokenDataset(src_tokens, self.atom_dict.eos())
-
-        src_coord = KeyDataset(dataset, "coordinates")
-        src_coord = ToTorchDataset(src_coord, 'float32')
-        src_coord = PrependAndAppendCoordsDataset(src_coord, 0.0)
-
-        src_distance = DistanceDataset(src_coord)
-        src_distance = RightPadDataset2D(src_distance, pad_idx=0)
-
-        src_edge_type = KeyDataset(dataset, "bonds")
-        src_edge_type = SparseToDenseMatrixDataset(src_edge_type, src_tokens_raw)
-        src_edge_type = PrependAndAppendSquareMatrix(src_edge_type, val=0)
-        src_edge_type = RightPadDataset2D(src_edge_type, pad_idx=0)
-
-        atom_feature = KeyDataset(dataset, "atom_feature")
-        atom_feature = ToTorchDataset(atom_feature, 'long')
-        atom_feature = PrependTokenDataset(atom_feature, 0)
-        atom_feature = AppendTokenDataset(atom_feature, 0)
-        atom_feature = RightPadDataset(atom_feature, pad_idx=0)
-
-        # CG stream
-        cg_tokens_raw = KeyDataset(dataset, "cg_tokens")
-        cg_tokens_raw = TokenizeDataset(cg_tokens_raw, self.fung_dict, max_seq_len=self.max_cg_tokens)
-        cg_tokens_ds = PrependTokenDataset(cg_tokens_raw, self.fung_dict.bos())
-        cg_tokens_ds = AppendTokenDataset(cg_tokens_ds, self.fung_dict.eos())
-
-        cg_coord = KeyDataset(dataset, "cg_coordinates")
-        cg_coord = ToTorchDataset(cg_coord, 'float32')
-        cg_coord = PrependAndAppendCoordsDataset(cg_coord, 0.0)
-
-        cg_distance = DistanceDataset(cg_coord)
-        cg_distance = RightPadDataset2D(cg_distance, pad_idx=0)
-
-        cg_edge_type_ds = KeyDataset(dataset, "cg_edge_type")
-        cg_edge_type_ds = SymmetrizeEdgeDataset(cg_edge_type_ds)
-        cg_edge_type_ds = SparseToDenseMatrixDataset(cg_edge_type_ds, cg_tokens_raw)
-        cg_edge_type_ds = PrependAndAppendSquareMatrix(cg_edge_type_ds, val=0)
-        cg_edge_type_ds = RightPadDataset2D(cg_edge_type_ds, pad_idx=0)
-
-        funcgroup_feature_ds = KeyDataset(dataset, "funcgroup_feature")
-        funcgroup_feature_ds = ToTorchDataset(funcgroup_feature_ds, 'long')
-        funcgroup_feature_ds = PrependAndAppendCoordsDataset(funcgroup_feature_ds, 0)
-        funcgroup_feature_ds = RightPadDataset2D0(funcgroup_feature_ds, pad_idx=0)
-
-        net_input = {
-            "src_tokens": RightPadDataset(src_tokens, pad_idx=self.atom_dict.pad()),
-            "src_coord": RightPadDataset2D0(src_coord, pad_idx=0),
-            "src_distance": src_distance,
-            "src_edge_type": src_edge_type,
-            "atom_feature": atom_feature,
-            "cg_tokens": RightPadDataset(cg_tokens_ds, pad_idx=self.fung_dict.pad()),
-            "cg_coord": RightPadDataset2D0(cg_coord, pad_idx=0),
-            "cg_distance": cg_distance,
-            "cg_edge_type": cg_edge_type_ds,
-            "funcgroup_feature": funcgroup_feature_ds,
-        }
-
-        return NestedDictionaryDataset({"net_input": net_input})
-
-
-class SingleStreamSpecPredictor(Property_Predictor):
-    """Single-tower spectrum predictor (atom-only)."""
-    pass
+        return self.predict(coords=coords, species=species, batch_size=batch_size)
 
 
 # ar权重： /fs_mol/wyc/inverse_design/checkpoints_generation_v3/checkpoint_last.pt
@@ -841,7 +615,7 @@ class Token_Predictor(object):
         """
         # 加载checkpoint
         state = checkpoint_utils.load_checkpoint_to_cpu(model_pth)
-        self.args = _prepare_checkpoint_args(state['args'])
+        self.args = state['args']
 
         # 设置task
         self.task = tasks.setup_task(self.args)

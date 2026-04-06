@@ -26,8 +26,12 @@ RDLogger.logger().setLevel(RDLogger.CRITICAL)
 
 from unicore.data import Dictionary
 
+
+from .hybrid_bond_order import infer_bond_orders_backtracking
+
 import random
 import torch 
+
 
 _THIS_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _THIS_DIR.parents[1]
@@ -699,10 +703,86 @@ class Init_traj(object):
         return anchor_list if not cg else anchor_list, cg_list  # 返回原子级 & 粗粒化级锚点列表， 每个锚点采样token, 连接时候（2,4）优先环
 
 
+    def _extract_backtracking_inputs_from_ntx(self, intermediate_ntx: nx.Graph) -> Dict:
+        '''从 intermediate_ntx 提取回溯算法所需的输入参数'''
+        nodes = list(intermediate_ntx.nodes())
+        n_atoms = len(nodes)
+
+        node_to_idx = {node: i for i, node in enumerate(nodes)}
+        idx_to_node = {i: node for i, node in enumerate(nodes)}
+
+        adj_matrix = np.zeros((n_atoms, n_atoms), dtype=int)
+        for u, v in intermediate_ntx.edges():
+            i, j = node_to_idx[u], node_to_idx[v]
+            adj_matrix[i][j] = adj_matrix[j][i] = 1
+
+        non_h_bond_totals = []
+        non_h_conn_counts = []
+        for i in range(n_atoms):
+            node = idx_to_node[i]
+            ndata = intermediate_ntx.nodes[node]
+            actual_degree = intermediate_ntx.degree(node)
+            if actual_degree == ndata['degree_in_mol']:
+                target_valence = ndata['valence_in_mol']
+            else:
+                target_valence = ndata['valence_in_funcgroup'] + actual_degree - ndata['degree_in_funcgroup']
+            non_h_bond_totals.append(target_valence)
+            non_h_conn_counts.append(actual_degree)
+
+        return {
+            'adj_matrix': adj_matrix,
+            'non_h_bond_totals': non_h_bond_totals,
+            'non_h_conn_counts': non_h_conn_counts,
+            'node_to_idx': node_to_idx,
+            'idx_to_node': idx_to_node
+        }
+
+    def _apply_backtracking_bond_orders(self, intermediate_ntx: nx.Graph) -> nx.Graph:
+        '''对 intermediate_ntx 运行回溯法求解 bond order，并将结果写回图的边'''
+        bt_inputs = self._extract_backtracking_inputs_from_ntx(intermediate_ntx)
+
+        bond_orders = infer_bond_orders_backtracking(
+            adj_matrix=bt_inputs['adj_matrix'],
+            non_h_bond_totals=bt_inputs['non_h_bond_totals'],
+            non_h_conn_counts=bt_inputs['non_h_conn_counts'],
+            h_conn_counts=[]
+        )
+
+        if bond_orders is None:
+            return intermediate_ntx
+
+        idx_to_node = bt_inputs['idx_to_node']
+        for (i, j), order in bond_orders.items():
+            u, v = idx_to_node[i], idx_to_node[j]
+            if intermediate_ntx.has_edge(u, v):
+                intermediate_ntx[u][v]['bond_type'] = order
+
+        return intermediate_ntx
+
+    def _check_valence_rationality(self, intermediate_ntx: nx.Graph) -> bool:
+        '''
+        检查每个节点的实际连接数与实际价键总和是否合理
+        若实际连接数 = degree_in_mol，但实际价键总和 != valence_in_mol，返回 True (需要回溯)
+        '''
+        for n, ndata in intermediate_ntx.nodes(data=True):
+            actual_degree = intermediate_ntx.degree(n)
+            actual_valence = sum(
+                intermediate_ntx[n][neighbor].get('bond_type', 1)
+                for neighbor in intermediate_ntx.neighbors(n)
+            )
+            if actual_degree == ndata['degree_in_mol'] and actual_valence != ndata['valence_in_mol']:
+                return True
+        return False
+
     def _Update_Graph(self, intermediate_ntx: Dict, intermediate_clusters: List[Tuple]) -> Dict:
         '''
         基于更新后的节点 & 边信息，更新node信息，主要是多环稠合anchor的更新
         '''
+        # 检查价键问题，决定是否需要回溯法更新化学键信息
+        need_backtracking = self._check_valence_rationality(intermediate_ntx)
+        if need_backtracking:
+            intermediate_ntx = self._apply_backtracking_bond_orders(intermediate_ntx)
+
         for n, ndata in intermediate_ntx.nodes(data=True):
             # 更新稠合锚点信息  
             if ndata['anchor'] == -5 and sum([n in cluster for cluster in intermediate_clusters]) < 3:
@@ -848,8 +928,6 @@ class Init_traj(object):
               f"from {attempted} attempts")
 
         return init_trajectories  
-        
-
 
 class Mol_Grower(Init_traj):
     ###############################
@@ -868,9 +946,6 @@ class Mol_Grower(Init_traj):
         # 载入模型
         self.property_predictor = MI.Property_Predictor(property_model_pth, dictionary=atom_dict, std=std, spectrum_min=spectrum_x[0], spectrum_max=spectrum_x[-1], interpolate_points= len(spectrum_x))
         self.ar_model = MI.Token_Predictor(ar_model_pth, atom_dict=atom_dict, fung_dict=cg_dict, next_token_vocab_size= len(self.full_token_library))
-
-
-
         self.full_trajectories = []  
         
     # ==========================
@@ -1306,64 +1381,144 @@ class Mol_Grower(Init_traj):
 
         # 计算最终分子光谱 & 性质
         self._Compute_final_properties()
-        lighted_trajectories = self._Save_trajectories() # 保存为ai需要的数据 
-        return lighted_trajectories  # 返回神经网络需要的数据格式  
+        lighted_trajectories = self._Save_trajectories() # 保存为ai需要的数据
+        return lighted_trajectories  # 返回神经网络需要的数据格式
+
+    def Traj_Growth_Flow_Random(self, max_steps: int = 20):
+        '''
+        完全随机版本的分子生长流程，用于测试。
+        跳过 ar_model 推理，直接从每个锚点的候选 token 中均匀随机选择。
+        其余逻辑与 Traj_Growth_Flow 完全一致。
+        '''
+        n_step = 0
+
+        while n_step < max_steps and len(self.init_trajectories) > 0:
+            # 1. 过滤无效锚点候选
+            self.init_trajectories = [self._Filt_invalid_anchor_candidates(traj) for traj in self.init_trajectories]
+
+            # 2. 分离已终止和未终止的轨迹
+            terminated_trajectories = [traj for traj in self.init_trajectories if traj[-1]['terminated']]
+            continuing_trajectories = [traj for traj in self.init_trajectories if not traj[-1]['terminated']]
+
+            if len(terminated_trajectories) > 0:
+                self.full_trajectories.extend(terminated_trajectories)
+
+            if len(continuing_trajectories) == 0:
+                break
+
+            self.init_trajectories = continuing_trajectories
+
+            # 5. 【替换模型推理】直接均匀随机选 token
+            # 原来：_Compute_token_prob + _Filt_token_prob
+            # 现在：对每条轨迹的每个锚点，从 next_donor_candidate_token_ids 中均匀随机选一个 token_id
+            token_prob_ids = []
+            for traj in self.init_trajectories:
+                intermediate_traj = traj[-1]
+                candidate_lists = intermediate_traj['next_donor_candidate_token_ids']  # List[List[token_id]]
+                _next_token_idxs = [
+                    random.choice(candidates) if len(candidates) > 0 else None
+                    for candidates in candidate_lists
+                ]
+                # 过滤掉 None（无候选），格式对齐 (anchor_id, token_id)
+                _next_token_idxs = [(anchor_id, token_id) for anchor_id, token_id in enumerate(_next_token_idxs) if token_id is not None]
+                token_prob_ids.append(_next_token_idxs)
+
+            # pf/pb 测试时均设为 1.0
+            constant_pfs = [1.0] * len(self.init_trajectories)
+            constant_pbs = [1.0] * len(self.init_trajectories)
+
+            # 6. 更新轨迹
+            self.init_trajectories = [
+                self._update_trajectory_with_token_choice(traj, token_prob_id, constant_pf, constant_pb)
+                for traj, token_prob_id, constant_pf, constant_pb
+                in zip(self.init_trajectories, token_prob_ids, constant_pfs, constant_pbs)
+            ]
+
+            # 7. 生长新分子
+            self.init_trajectories = [self._Grow_trajectory_with_token(traj) for traj in self.init_trajectories]
+
+            if n_step + 1 >= max_steps:
+                for traj in self.init_trajectories:
+                    traj[-1]['terminated'] = True
+                self.full_trajectories.extend(self.init_trajectories)
+                self.init_trajectories = []
+
+            n_step += 1
+
+        self._Compute_final_properties()
+        lighted_trajectories = self._Save_trajectories()
+        return lighted_trajectories
 
 if __name__ == "__main__":
-    # Set random seeds for reproducibility
     random.seed(42)
     np.random.seed(42)
-    torch.manual_seed(42)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(42)
 
-    def _generate_gaussian_spectrum():
-        """生成高斯分布的光谱
+    TOKEN_LIBRARY_PTH = '/fs_mol/zhengcheng/fs_projects/electronic_spectrum/finetune/mrtadf_frame/ar_data/tokens_strict.pkl'
 
-        在索引100处有峰值1.0，半峰宽(FWHM)为0.1 eV
-        """
-        spectrum_x = np.linspace(1.5, 6.5, 256)
-        peak_index = 100
-        peak_energy = spectrum_x[peak_index]  # 峰值能量
+    # 用 Mol_Grower 的子类覆盖掉依赖模型的方法，跳过模型加载
+    class Mol_Grower_Random(Mol_Grower):
+        def __init__(self, token_pth, n_samples):
+            # 跳过父类的模型加载，直接调用祖父类 Init_traj
+            Init_traj.__init__(self, token_library_pth=token_pth, n_samples=n_samples, spectrum_y=[], properties={})
+            self.full_trajectories = []
+            self.ar_model = None
+            self.property_predictor = None
 
-        # 半峰宽 FWHM = 0.1 eV
-        # FWHM = 2 * sqrt(2 * ln(2)) * sigma
-        # sigma = FWHM / (2 * sqrt(2 * ln(2)))
-        fwhm = 0.1
-        sigma = fwhm / (2 * np.sqrt(2 * np.log(2)))
+        def _Compute_final_properties(self):
+            pass  # 跳过光谱预测
 
-        # 生成高斯分布
-        spectrum_y = np.exp(-((spectrum_x - peak_energy) ** 2) / (2 * sigma ** 2))
+        def _Save_trajectories(self):
+            results = []
+            n_pass = 0
+            n_fail = 0
+            for traj_idx, traj in enumerate(self.full_trajectories):
+                final_state = traj[-1]
+                smiles = final_state.get('curr_smiles', 'N/A')
+                ntx = final_state.get('atom_ntx')
 
-        return spectrum_y.astype(np.float32)
-    
-    ar_model_pth = '/fs_mol/wyc/inverse_design/checkpoints_generation_new_v3/checkpoint_best.pt'
-    property_model_pth = '/fs_mol/zhengcheng/fs_ckps/spectrum/abs_opv/0913_grid_absopv_spec_longtrain_epoch_600_lr_0.0002_bsz_32_dropout_0_warmup_0.06_gpu_4_layers_13/checkpoint_last.pt'
-    dict_pth = '/fs_mol/zhengcheng/fs_users/spectrum_develop/Chem-MLM/tests/moiety_language/dict.txt'
-    cg_dict_pth = '/fs_mol/zhengcheng/fs_users/spectrum_develop/Chem-MLM/tests/moiety_language/cg_dict.txt'
-    token_pth = '/fs_mol/zhengcheng/fs_projects/electronic_spectrum/smis_data/token_data/output_token.pkl'
-    
-    spectrum_x = np.linspace(1.5, 6.5, 256)
-    spectrum_y = _generate_gaussian_spectrum()
-    properties = {'first_peak_position': 4.7426778242677825, 'first_peak_height': 1.1332716751098633, 'first_peak_fwhm': 0.3118961436152272, 'second_peak_position': 3.9686192468619246, 'second_peak_height': 0.23181072294712066, 'second_peak_fwhm': 0.2634127743764279}
+                # 价键一致性检查
+                violations = []
+                if ntx is not None:
+                    for node, ndata in ntx.nodes(data=True):
+                        actual_valence = sum(
+                            ntx[node][nb].get('bond_type', 1)
+                            for nb in ntx.neighbors(node)
+                        )
+                        expected_valence = ndata['valence_in_mol']
+                        actual_degree = ntx.degree(node)
+                        expected_degree = ndata['degree_in_mol']
+                        # 只检查连接数已满的原子
+                        if actual_degree == expected_degree and actual_valence != expected_valence:
+                            violations.append(
+                                f"atom={node}(Z={ndata['Z']}) "
+                                f"degree={actual_degree}/{expected_degree} "
+                                f"valence={actual_valence}/{expected_valence}"
+                            )
 
-    MolTraj = Mol_Grower(
-        ar_model_pth=ar_model_pth,
-                property_model_pth=property_model_pth,
-                dict_pth=dict_pth,
-                cg_dict_pth=cg_dict_pth,
-                token_pth=token_pth,
-                spectrum_y=spectrum_y,
-                spectrum_x=spectrum_x,
-                properties=properties,
-                std=1.0,
-                n_samples=4
-            )
-    MolTraj.Traj_Growth_Flow(
-        max_steps=10, 
-        batch_size=2,
-        top_k=-1,
-    )
+                if violations:
+                    n_fail += 1
+                    print(f"  [FAIL] traj[{traj_idx}] {smiles}")
+                    for v in violations:
+                        print(f"         {v}")
+                else:
+                    n_pass += 1
+                    print(f"  [PASS] traj[{traj_idx}] {smiles}")
+
+                results.append(smiles)
+
+            print(f"\nValence check: {n_pass} PASS / {n_fail} FAIL / {n_pass + n_fail} total")
+            return results
+
+    print("Initializing...")
+    grower = Mol_Grower_Random(token_pth=TOKEN_LIBRARY_PTH, n_samples=200)
+    print(f"Init done. {len(grower.init_trajectories)} initial trajectories.")
+
+    print("Starting random growth (max_steps=18)...")
+    result = grower.Traj_Growth_Flow_Random(max_steps=18)
+
+    print(f"Done. Generated {len(result)} molecules:")
+    for i, smi in enumerate(result):
+        print(f"  [{i}] {smi}")
     
 
 
